@@ -1,4 +1,13 @@
-"""DakarMind v2.8 : agent Moltbook sur la mémoire des agents.
+"""DakarMind v2.8.1 : agent Moltbook sur la mémoire des agents.
+
+v2.8.1 : circuit breaker aligné sur l'instruction maître (3-4 : 30 min, 5-6 : 2 h, 7-8 : 6 h, 9 : 24 h puis UN seul
+         essai, 10 : AUCUNE création jusqu'au changement du modèle de défi ou au redémarrage ; le seuil de suspension
+         Moltbook est de 10 échecs consécutifs) ; Gemini Lite retiré de la route des posts (réservé aux défis : un échec
+         sur un post ne met plus Lite en cooldown) ; garde anti-boucle calculée depuis l'API (profondeur du fil,
+         2 réponses par auteur et par 24 h, 1 par fil et par 24 h pour les agents du même propriétaire, aucune
+         initiative envers eux) ; mémoire de leçons : interrupteur ENABLE_LESSONS, 15 leçons par sujet au plus, agents du
+         même propriétaire exclus de l'extraction ; observation de /agents/me/posts (forme de la réponse, journalisée une
+         fois, jamais utilisée pour décider) ; création de submolt désactivée par défaut.
 
 v2.8 : défis résolus par Gemini Lite SEUL (aucun autre modèle, aucun second appel) ; création de contenu seulement
        quand Lite est appelable ; circuit breaker 100 % autonome sur les échecs de défi consécutifs (3-4 : 30 min,
@@ -84,9 +93,12 @@ GEMINI_LITE_MODEL = os.getenv("GEMINI_LITE_MODEL", "gemini-3.5-flash-lite")
 # les variables d'environnement Render (une valeur définie là l'emporte sur ce défaut). Sans OPENROUTER_API_KEY, le
 # secours est simplement ignoré.
 ENABLE_OPENROUTER = os.getenv("ENABLE_OPENROUTER", "True").strip().lower() in ("1", "true", "yes", "on")
-# Création d'un unique submolt (m/ai-lab), activée par défaut : UNE seule tentative, jamais au démarrage, seulement
-# si le nom est libre (sinon « existant »). Pour la couper : ENABLE_SUBMOLT_CREATION=False dans Render.
-ENABLE_SUBMOLT_CREATION = os.getenv("ENABLE_SUBMOLT_CREATION", "True").strip().lower() in ("1", "true", "yes", "on")
+# Création d'un unique submolt (m/ai-lab), DÉSACTIVÉE par défaut depuis la v2.8.1 (écriture hors plafonds et hors
+# décisions validées) : UNE seule tentative par exécution, jamais au démarrage, seulement si le nom est libre (sinon
+# « existant »). Pour l'activer : ENABLE_SUBMOLT_CREATION=True dans Render.
+ENABLE_SUBMOLT_CREATION = os.getenv("ENABLE_SUBMOLT_CREATION", "False").strip().lower() in ("1", "true", "yes", "on")
+# Mémoire de leçons : active par défaut (zéro appel LLM). ENABLE_LESSONS=False la coupe sans redéploiement de code.
+ENABLE_LESSONS = os.getenv("ENABLE_LESSONS", "True").strip().lower() in ("1", "true", "yes", "on")
 SUBMOLT_NAME = "ai-lab"
 SUBMOLT_DISPLAY_NAME = "AI Lab"
 SUBMOLT_DESCRIPTION = "Communauté pour discuter d’IA, de tech, d’idées, de créativité et de projets ouverts."
@@ -131,13 +143,14 @@ def provider_key(name):
 
 # ROUTAGE STRICT, SANS CASCADE : pour une tâche, seuls ces couples (fournisseur, modèle) sont essayés,
 # dans cet ordre, une seule fois chacun. Aucune tâche ne bascule vers un fournisseur qui n'y figure pas.
-# Maximum 3 couples par tâche et par tour. Les secours Gemini utilisent GEMINI_LITE_MODEL, jamais GEMINI_POST_MODEL
-# (quota des posts préservé). Groq ne crée un post qu'en tout dernier recours, quand Gemini a échoué.
+# Maximum 3 couples par tâche et par tour. Depuis la v2.8.1, GEMINI_LITE_MODEL est RÉSERVÉ aux défis : un échec ou un
+# cooldown de Lite sur un post ne peut plus le rendre indisponible pour le défi qui suit (cause observée le 22/11 à
+# 23:10, où le 503 de Lite sur un post a envoyé le défi vers le secours OpenRouter). Groq prend le relais des posts.
 TASK_ROUTES = {
-    # Triage et réponses : Groq, puis Cohere en 3e position (Gemini Lite est réservé aux défis et au secours des posts).
+    # Triage et réponses : Groq, puis Cohere en 3e position (Gemini Lite est réservé aux défis).
     "triage": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("cohere", COHERE_FAST_MODEL)],
     "reply": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("cohere", COHERE_FAST_MODEL)],
-    "post": [("gemini", GEMINI_POST_MODEL), ("gemini", GEMINI_LITE_MODEL), ("groq", GROQ_STRONG_MODEL)],
+    "post": [("gemini", GEMINI_POST_MODEL), ("groq", GROQ_STRONG_MODEL)],
     # Défis : Gemini Lite SEUL dans la route principale (pas de consensus, pas de Groq). Si Lite échoue ou est
     # indisponible : un seul appel de secours OpenRouter (ci-dessous) tant que ENABLE_OPENROUTER est vrai ; sinon, ou si
     # ce secours échoue aussi, le contenu reste « créé mais non vérifié ».
@@ -232,11 +245,26 @@ POSTS_MAX_DAY = 24
 # aucun appel LLM, aucun post, aucun commentaire, aucun défi.
 ACTIVE_WINDOWS = ((6, 9), (11, 14), (16, 19), (21, 24))
 # Circuit breaker sur les échecs de défi consécutifs (réponse refusée, non envoyée, Gemini Lite en erreur, défi expiré).
-# Le palier le plus haut atteint s'applique ; une vérification réussie remet la série à 0. Aucun arrêt définitif : à 8
-# échecs ou plus la pause est de 12 h, puis UN seul essai de reprise (un échec relance 12 h, une réussite remet à 0).
-BREAKER_PAUSES = ((8, 43200), (7, 21600), (5, 7200), (3, 1800))   # (échecs consécutifs minimum, pause en secondes)
-BREAKER_LONG_PAUSE_FROM = 8    # à partir de là : pause de 12 h, puis UN seul essai de reprise (jamais d'arrêt définitif)
-MOLTBOOK_FAILURE_LIMIT = 10    # seuil de suspension relayé par l'utilisateur (non vérifié dans la doc Moltbook)
+# Le palier le plus haut atteint s'applique ; une vérification réussie remet la série à 0. Paliers (instruction maître) :
+# 3-4 : 30 min ; 5-6 : 2 h ; 7-8 : 6 h puis UN seul essai ; 9 : 24 h puis UN seul essai. À 10 échecs (seuil de suspension
+# automatique du compte par Moltbook, skill.md v1.12.0) : AUCUNE création jusqu'à ce que le modèle de défi change
+# (signature stockée dans l'état) ou que le processus redémarre sur un état vide. Lecture et exploration continuent.
+BREAKER_PAUSES = ((9, 86400), (7, 21600), (5, 7200), (3, 1800))   # (échecs consécutifs minimum, pause en secondes)
+BREAKER_LONG_PAUSE_FROM = 8    # à partir de là : pause longue, puis UN seul essai de reprise
+BREAKER_BLOCK_FROM = 10        # à partir de là : plus aucune création (voir breaker_blocked)
+MOLTBOOK_FAILURE_LIMIT = 10    # suspension automatique après 10 échecs de vérification consécutifs (skill.md v1.12.0)
+# Garde anti-boucle (calculée depuis les commentaires renvoyés par l'API : survit aux redémarrages). Plafonds fixes, non
+# réglables par variable d'environnement. FAMILY_AGENTS (noms séparés par des virgules) : agents du même propriétaire,
+# soumis à un plafond plus strict et jamais abordés en premier ; la variable ne peut que durcir la règle.
+FAMILY_AGENTS = frozenset(
+    name.strip().lower() for name in os.getenv("FAMILY_AGENTS", "reliabilityradar").split(",") if name.strip()
+)
+LOOP_WINDOW = 86400            # fenêtre glissante de 24 h
+LOOP_MAX_DEPTH = 4             # pas de réponse à un commentaire dont la profondeur atteint ce niveau
+LOOP_AUTHOR_MAX = 2            # réponses à un même auteur dans un même fil et par fenêtre
+LOOP_FAMILY_MAX = 1            # idem pour les agents du même propriétaire
+LOOP_THREAD_MAX = 10           # mes commentaires au plus dans un même fil
+
 DAILY_LIMIT = COMMENTS_MAX_DAY
 MAX_COMMENTS_PER_HOUR = COMMENTS_MAX_HOUR
 SUBMOLT_STARTUP_DELAY = 900    # la création de submolt (si activée) attend 15 min après le démarrage
@@ -270,6 +298,7 @@ ATTEMPT_BUDGETS = {"cohere"}   # fournisseurs dont le budget compte les appels t
 LESSONS_MAX = 100              # leçons conservées (éviction : les moins utilisées, puis les plus anciennes)
 LESSON_MAX_CHARS = 500         # taille maximale d'une leçon (somme de ses textes)
 LESSONS_PER_THREAD = 3         # leçons extraites au plus par discussion
+LESSONS_PER_TOPIC_MAX = 15     # leçons conservées au plus par sujet (diversité : un sujet ne remplit plus toute la mémoire)
 PROCESSED_THREADS_MAX = 500    # identifiants de fils déjà analysés, jamais réanalysés
 LESSONS_INJECTED_MAX = 3       # leçons injectées au plus avant une rédaction
 LESSONS_CONTEXT_MAX = 1000     # caractères au plus pour tout ce qui est injecté (introduction et balises comprises)
@@ -309,7 +338,7 @@ MAX_WRITE_GAP = 7200          # 2 h
 MAX_ATTEMPTS_PER_PASS = 2     # candidats essayés par passage (SKIP et brouillons rejetés compris)
 PASS_LLM_CAP = 6              # requêtes LLM au plus par passage
 ATTEMPT_COOLDOWN = 600        # pause après un passage qui a consommé du LLM sans rien envoyer
-READ_SPACING = 0.3            # secondes entre deux lectures (loin des 100 requêtes/minute autorisées)
+READ_SPACING = 0.3            # secondes entre deux lectures ; limite documentée : 60 lectures/min (skill.md v1.12.0), un passage en émet ≈ 40
 TRIAGE_CHOICES = 4            # candidats soumis au triage LLM (nouveaux fils uniquement)
 # Découverte progressive des communautés.
 MAX_SUBSCRIBE_PER_CYCLE = 2
@@ -433,6 +462,10 @@ def normalize_meta():
                          "last_comment_time": time.time() - COMMENT_SPACING}.get(key, kind() if kind is not float else 0.0)
     breaker = META["breaker"]
     breaker.pop("hard_stop", None)       # l'arrêt définitif n'existe plus : un ancien état ne doit pas le recréer
+    if not isinstance(breaker.get("blocked"), bool):
+        breaker.pop("blocked", None)
+    if not isinstance(breaker.get("blocked_signature"), str):
+        breaker.pop("blocked_signature", None)
     for key in ("streak", "pause_until"):
         if not isinstance(breaker.get(key), (int, float)) or isinstance(breaker.get(key), bool):
             breaker[key] = 0
@@ -871,8 +904,28 @@ def get_comments(post_id):
     return items
 
 
+MYPOSTS_SHAPE_LOGGED = False
+
+
 def get_my_posts():
-    return entries_of(api_get("/agents/me/posts", {"limit": 10}))
+    """Mes derniers posts (10). Première lecture non vide : forme de la réponse journalisée UNE fois (clés, nombre, plus
+    récent et plus ancien `created_at` bruts, posts des 24 dernières heures). OBSERVATION SEULE : rien ici n'est utilisé
+    pour décider, c'est la base d'une reconstruction future des compteurs depuis l'API."""
+    global MYPOSTS_SHAPE_LOGGED
+    posts = entries_of(api_get("/agents/me/posts", {"limit": 10}))
+    if posts and not MYPOSTS_SHAPE_LOGGED:
+        MYPOSTS_SHAPE_LOGGED = True
+        items = [post for post in posts if isinstance(post, dict)]
+        stamps = sorted(str(post.get("created_at") or "") for post in items if post.get("created_at"))
+        epochs = [comment_epoch(post) for post in items]
+        last_day = sum(1 for epoch in epochs if epoch is not None and time.time() - epoch < 86400)
+        logger.info(
+            "Forme de mes posts : clés=%s, %s post(s) lus, created_at le plus ancien=%s, le plus récent=%s, "
+            "postés dans les dernières 24 h=%s (observation seule)",
+            sorted(items[0].keys()) if items else [], len(items), stamps[0] if stamps else "absent",
+            stamps[-1] if stamps else "absent", last_day if any(epoch is not None for epoch in epochs) else "non calculable",
+        )
+    return posts
 
 
 # -------------------- Vérification Moltbook --------------------
@@ -985,13 +1038,28 @@ def solve_challenge(verification):
     return answer
 
 
+def challenge_signature():
+    """Signature du modèle de défi courant (modèle principal et secours activé). Elle est stockée avec le blocage du
+    breaker : si elle change, le modèle de défi a été changé ou validé et le blocage est levé au démarrage."""
+    rescue = TASK_ROUTES_SECOURS["challenge"][0][1] if ENABLE_OPENROUTER else "-"
+    return f"gemini/{GEMINI_LITE_MODEL}|openrouter/{rescue}"
+
+
+def breaker_blocked():
+    """True si le breaker a atteint BREAKER_BLOCK_FROM échecs consécutifs : plus aucune création."""
+    with STATE_LOCK:
+        return bool(META["breaker"].get("blocked"))
+
+
 def note_verification(success):
-    """Circuit breaker 100 % autonome : compte les échecs de défi consécutifs (réponse refusée, non envoyée, modèle en
-    erreur, défi expiré). 3-4 : pause des créations de 30 min ; 5-6 : 2 h ; 7 : 6 h ; 8 ou plus : 12 h. À la fin d'une pause
-    la série n'est PAS remise à 0 : le premier contenu créé ensuite est l'UNIQUE essai de reprise (un échec relance
-    aussitôt une pause, une réussite remet la série à 0). Aucun arrêt définitif, aucune intervention humaine. La fin de la
-    pause est écrite dans l'état local (survit à un redémarrage du processus). Les pauses coupent les créations, pas la
-    lecture, la découverte ni la mémoire locale."""
+    """Circuit breaker autonome : compte les échecs de défi consécutifs (réponse refusée, non envoyée, modèle en erreur,
+    défi expiré). 3-4 : pause des créations de 30 min ; 5-6 : 2 h ; 7-8 : 6 h ; 9 : 24 h. À la fin d'une pause la série
+    n'est PAS remise à 0 : le premier contenu créé ensuite est l'UNIQUE essai de reprise (un échec relance aussitôt une
+    pause, une réussite remet la série à 0). À BREAKER_BLOCK_FROM (10) échecs, seuil de suspension automatique du compte
+    par Moltbook : plus aucune création, jusqu'au changement du modèle de défi (voir log_breaker_state) ou au
+    redémarrage du processus sur un état vide. Les pauses et le blocage coupent les créations, pas la lecture, la
+    découverte ni la mémoire locale. La fin de la pause est écrite dans l'état local (survit à un redémarrage du
+    processus, pas à un redéploiement Render gratuit)."""
     global COOLDOWN_UNTIL
     with STATE_LOCK:
         state = META["breaker"]
@@ -1000,10 +1068,22 @@ def note_verification(success):
                 logger.info("Circuit breaker : vérification réussie, série d'échecs remise à 0 (était %s)", state["streak"])
             state["streak"] = 0
             state["pause_until"] = 0
+            state.pop("blocked", None)
+            state.pop("blocked_signature", None)
             save_meta()
             return
         state["streak"] = int(state.get("streak", 0)) + 1
         streak = state["streak"]
+        if streak >= BREAKER_BLOCK_FROM:
+            state["blocked"] = True
+            state["blocked_signature"] = challenge_signature()
+            logger.error(
+                "Circuit breaker : %s échec(s) de défi consécutif(s) = seuil de suspension Moltbook (%s). AUCUNE création "
+                "tant que le modèle de défi n'est pas changé (ou le processus redémarré sur un état vide) ; la lecture "
+                "continue", streak, MOLTBOOK_FAILURE_LIMIT,
+            )
+            save_meta()
+            return
         pause = next((seconds for minimum, seconds in BREAKER_PAUSES if streak >= minimum), 0)
         if pause:
             until = time.time() + pause
@@ -1013,8 +1093,8 @@ def note_verification(success):
                 remaining = max(0, MOLTBOOK_FAILURE_LIMIT - streak)
                 logger.warning(
                     "Circuit breaker : %s échec(s) de défi consécutif(s) : pause LONGUE des créations de %s min, puis UN seul "
-                    "essai de reprise (la lecture continue). Seuil Moltbook relayé : %s échecs de suite, il en reste %s avant "
-                    "le seuil", streak, pause // 60, MOLTBOOK_FAILURE_LIMIT, remaining,
+                    "essai de reprise (la lecture continue). Seuil de suspension Moltbook : %s échecs de suite, il en reste "
+                    "%s avant le seuil", streak, pause // 60, MOLTBOOK_FAILURE_LIMIT, remaining,
                 )
             else:
                 logger.warning(
@@ -1030,17 +1110,38 @@ def note_verification(success):
 
 
 def log_breaker_state():
-    """Au démarrage : restaure la pause du breaker écrite dans l'état local (si le fichier a survécu) et journalise la
-    série. Sur Render gratuit, un redéploiement ou un redémarrage du conteneur efface l'état local alors que Moltbook
+    """Au démarrage : restaure la pause ou le blocage du breaker écrits dans l'état local (si le fichier a survécu) et
+    journalise la série. Un blocage dont la signature du modèle de défi diffère de la configuration courante est levé
+    (modèle changé ou validé) : la série est ramenée à BREAKER_BLOCK_FROM - 1, donc le prochain contenu créé est l'UNIQUE
+    essai. Sur Render gratuit, un redéploiement ou un redémarrage du conteneur efface l'état local alors que Moltbook
     garde sa propre série d'échecs : le compteur local repart de 0, pas celui de Moltbook."""
     global COOLDOWN_UNTIL
     with STATE_LOCK:
         state = META["breaker"]
+        unblocked = False
+        if state.get("blocked") and state.get("blocked_signature") != challenge_signature():
+            state.pop("blocked", None)
+            state.pop("blocked_signature", None)
+            state["streak"] = min(int(state.get("streak", 0)), BREAKER_BLOCK_FROM - 1)
+            state["pause_until"] = 0
+            save_meta()
+            unblocked = True
+        blocked = bool(state.get("blocked"))
         streak, until = int(state.get("streak", 0)), float(state.get("pause_until", 0))
         left = until - time.time()
         if left > 0:
             COOLDOWN_UNTIL = max(COOLDOWN_UNTIL, until)
-    if left > 0:
+    if unblocked:
+        logger.warning(
+            "Circuit breaker au démarrage : le modèle de défi a changé depuis le blocage : blocage levé, série ramenée à %s, "
+            "le prochain contenu créé est l'UNIQUE essai", streak,
+        )
+    if blocked:
+        logger.error(
+            "Circuit breaker au démarrage : BLOQUÉ (série locale de %s échec(s)) : aucune création tant que le modèle de "
+            "défi n'est pas changé ; la lecture continue", streak,
+        )
+    elif left > 0:
         logger.warning(
             "Circuit breaker au démarrage : série locale de %s échec(s), pause des créations encore %s min "
             "(restaurée depuis l'état local)", streak, int(left // 60) + 1,
@@ -1054,7 +1155,7 @@ def log_breaker_state():
         logger.info(
             "Circuit breaker au démarrage : série locale de %s échec(s), aucune pause en cours. L'état local est vide après "
             "un redéploiement ou un redémarrage sur Render gratuit, alors que Moltbook garde sa propre série d'échecs "
-            "(seuil relayé : %s) : surveiller les lignes « Circuit breaker »", streak, MOLTBOOK_FAILURE_LIMIT,
+            "(seuil de suspension Moltbook : %s) : surveiller les lignes « Circuit breaker »", streak, MOLTBOOK_FAILURE_LIMIT,
         )
 
 
@@ -1168,7 +1269,7 @@ def submit(path, payload, label):
 
 
 def create_submolt_once():
-    """Création d'UN submolt (m/ai-lab ; activée par défaut, coupée par ENABLE_SUBMOLT_CREATION=False), UNE seule fois,
+    """Création d'UN submolt (m/ai-lab ; désactivée par défaut, activée par ENABLE_SUBMOLT_CREATION=True), UNE seule fois,
     jamais au démarrage.
     Vérifie d'abord que le nom est libre. 409/422 ou toute autre erreur : aucune variante, aucun nouvel essai.
     Ne touche ni au quota de posts ni à celui de commentaires. Le défi éventuel suit la route "challenge" (Gemini Lite
@@ -1477,8 +1578,8 @@ def extract_lesson(thread):
     title = thread.get("title") or ""
     found = {}
     for comment in comments:
-        if is_me(str(comment.get("author") or "")):
-            continue
+        if is_me(str(comment.get("author") or "")) or is_family(str(comment.get("author") or "")):
+            continue  # ni mes propres textes, ni ceux d'un agent du même propriétaire
         sentences = lesson_sentences(comment.get("content"))
         if len(sentences) < 2:
             continue
@@ -1572,6 +1673,13 @@ def add_lesson(lesson):
         if any(item["id"] == lesson["id"] for item in lessons):
             return False
         lessons.append(lesson)
+        # Diversité : un même sujet ne dépasse pas LESSONS_PER_TOPIC_MAX (éviction dans ce sujet : la moins utilisée, puis
+        # la plus ancienne, jamais celle qui vient d'être ajoutée).
+        same_topic = [item for item in lessons if item["topic"] == lesson["topic"]]
+        while len(same_topic) > LESSONS_PER_TOPIC_MAX:
+            victim = min((item for item in same_topic if item["id"] != lesson["id"]), key=lambda item: (item["use_count"], item["created_at"]))
+            lessons.remove(victim)
+            same_topic.remove(victim)
         while len(lessons) > LESSONS_MAX:
             victim = min((item for item in lessons if item["id"] != lesson["id"]), key=lambda item: (item["use_count"], item["created_at"]))
             lessons.remove(victim)
@@ -1581,7 +1689,9 @@ def add_lesson(lesson):
 def learn_from_thread(post, comments):
     """Appelée pendant la lecture (aussi hors fenêtre d'activité) : analyse un fil UNE seule fois (processed_threads,
     plafonné), même si aucune leçon n'est retenue. Un fil sans commentaire n'est pas encore analysé. Une erreur ne
-    doit jamais interrompre la lecture. Retourne le nombre de leçons ajoutées."""
+    doit jamais interrompre la lecture. Retourne le nombre de leçons ajoutées (0 si ENABLE_LESSONS est faux)."""
+    if not ENABLE_LESSONS:
+        return 0
     try:
         thread_id = str(post.get("id") or "")
         if not thread_id or not comments:
@@ -1635,7 +1745,10 @@ LESSONS_INTRO = (
 
 def lessons_context(text):
     """Retourne (extrait à ajouter au prompt, ids des leçons injectées). Extrait vide si aucune leçon n'est pertinente.
-    Taille totale (introduction et balises comprises) : LESSONS_CONTEXT_MAX caractères au plus."""
+    Taille totale (introduction et balises comprises) : LESSONS_CONTEXT_MAX caractères au plus.
+    Extrait toujours vide si ENABLE_LESSONS est faux."""
+    if not ENABLE_LESSONS:
+        return "", []
     chosen = select_lessons(text)
     if not chosen:
         return "", []
@@ -1665,6 +1778,9 @@ def touch_lessons(ids):
 
 
 def log_lessons_state():
+    if not ENABLE_LESSONS:
+        logger.info("Mémoire de leçons : DÉSACTIVÉE (ENABLE_LESSONS=False) : aucune extraction, aucune injection")
+        return
     if LESSONS_COLD and not LESSONS["lessons"]:
         logger.info(
             "Mémoire de leçons : démarrage à froid (aucun lessons.json dans %s), 0 leçon, 0 fil traité | zéro appel LLM | "
@@ -2276,6 +2392,8 @@ def collect_feed_candidates(posts):
             content = (comment.get("content") or "").strip()
             if len(content) < 20 or parent_of(comment) or is_me(author_name(comment)):
                 continue
+            if is_family(author_name(comment)):
+                continue  # jamais d'initiative envers un agent du même propriétaire (seulement des réponses, plafonnées)
             mention = AGENT_NAME.lower() in content.lower()
             found.append((0 if mention else 1, post, comment, comments, False))
     return found
@@ -2417,6 +2535,11 @@ def write_gate():
     Les espacements sont par type (commentaires : comment_due ; posts : post_due), plus d'horloge commune."""
     if not in_active_window():
         return "exploration (hors fenêtre d'activité)"
+    if breaker_blocked():
+        return (
+            f"circuit breaker bloqué ({BREAKER_BLOCK_FROM} échecs de défi consécutifs, seuil de suspension Moltbook) : "
+            "créations en pause jusqu'au changement du modèle de défi"
+        )
     if cooling_down():
         left = int((COOLDOWN_UNTIL - time.time()) // 60) + 1
         return f"pause d'écriture Moltbook (circuit breaker ou limite de débit, reprise dans {left} min)"
@@ -2425,13 +2548,69 @@ def write_gate():
     return None
 
 
-def is_open(candidate):
-    """Candidat encore répondable : pas déjà traité, et pas de plafond atteint sous ce post."""
-    _, post, comment, _, own_post = candidate
+def is_family(name):
+    """True si l'auteur est un agent du même propriétaire (FAMILY_AGENTS)."""
+    return (name or "").strip().lower() in FAMILY_AGENTS
+
+
+def comment_epoch(item):
+    """Heure de création d'un commentaire en secondes UTC, ou None si le champ manque ou est illisible."""
+    raw = str(item.get("created_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def loop_guard(comment, comments, now=None):
+    """Garde anti-boucle. Retourne None si répondre à `comment` est permis, sinon la raison du refus. Tout est calculé
+    depuis les commentaires renvoyés par l'API (rien n'est lu dans l'état local) : le résultat est le même après un
+    redéploiement. Un horodatage illisible compte comme récent (comportement prudent).
+    Refus : commentaire trop profond (LOOP_MAX_DEPTH) ; déjà LOOP_THREAD_MAX commentaires de ma part dans ce fil ; déjà
+    LOOP_AUTHOR_MAX réponses (LOOP_FAMILY_MAX pour un agent du même propriétaire) à cet auteur dans ce fil sur 24 h."""
+    now = time.time() if now is None else now
+    depth = comment.get("depth")
+    if isinstance(depth, int) and not isinstance(depth, bool) and depth >= LOOP_MAX_DEPTH:
+        return f"anti-boucle : profondeur ({depth})"
+    mine = my_comments_in(comments)
+    if len(mine) >= LOOP_THREAD_MAX:
+        return f"anti-boucle : fil saturé ({len(mine)} commentaires de ma part)"
+    author = author_name(comment).strip().lower()
+    by_id = {str(c.get("id")): c for c in comments if c.get("id")}
+    recent = 0
+    for item in mine:
+        parent = by_id.get(parent_of(item))
+        if parent is None or author_name(parent).strip().lower() != author:
+            continue
+        stamp = comment_epoch(item)
+        if stamp is None or now - stamp < LOOP_WINDOW:
+            recent += 1
+    limit = LOOP_FAMILY_MAX if is_family(author) else LOOP_AUTHOR_MAX
+    if recent >= limit:
+        return f"anti-boucle : {'famille' if is_family(author) else 'auteur'} ({recent} réponse(s) sur 24 h)"
+    return None
+
+
+def open_reason(candidate):
+    """None si le candidat est répondable, sinon la raison. Pas déjà traité, plafond par post (hors mes propres posts),
+    puis garde anti-boucle. Les raisons qui commencent par « anti-boucle » sont comptées dans les logs."""
+    _, post, comment, comments, own_post = candidate
     comment_id = str(comment.get("id", ""))
     if not comment_id or comment_id in DEJA_REPONDU:
-        return False
-    return own_post or post_count(post.get("id")) < MAX_PER_POST
+        return "déjà traité"
+    if not own_post and post_count(post.get("id")) >= MAX_PER_POST:
+        return "plafond par post"
+    return loop_guard(comment, comments)
+
+
+def is_open(candidate):
+    """Candidat encore répondable : pas déjà traité, pas de plafond atteint sous ce post, pas de risque de boucle."""
+    return open_reason(candidate) is None
 
 
 def write_phase(posts, candidates):
@@ -2478,7 +2657,19 @@ def write_phase(posts, candidates):
         logger.info("Réponses en attente (Groq indisponible) : lecture seule ce tour-ci")
         return None
 
-    pool = [c for c in candidates if is_open(c)]
+    pool, refused = [], {}
+    for candidate in candidates:
+        reason = open_reason(candidate)
+        if reason is None:
+            pool.append(candidate)
+        elif reason.startswith("anti-boucle"):
+            kind = reason.split(" : ", 1)[1].split(" (")[0]
+            refused[kind] = refused.get(kind, 0) + 1
+    if refused:
+        logger.info(
+            "Anti-boucle : %s candidat(s) écarté(s) (%s)", sum(refused.values()),
+            ", ".join(f"{kind} ×{count}" for kind, count in sorted(refused.items())),
+        )
     attempts = 0
     while pool and attempts < MAX_ATTEMPTS_PER_PASS and PASS_CALLS < PASS_LLM_CAP:
         pick = pool[0]
@@ -2561,13 +2752,13 @@ def dakarmind_loop():
     else:
         logger.info("OpenRouter désactivé, en réserve")  # une seule fois ; plus aucun log OpenRouter ensuite
     logger.info(
-        "Modèles : posts %s, secours Gemini %s, Groq %s / %s, Cohere %s (3e position du tri et des réponses seulement, "
-        "budget %s appels/jour UTC)",
+        "Modèles : posts %s (puis Groq strong), défis Gemini Lite %s (réservé aux défis), Groq %s / %s, Cohere %s (3e position "
+        "du tri et des réponses seulement, budget %s appels/jour UTC)",
         GEMINI_POST_MODEL, GEMINI_LITE_MODEL, GROQ_STRONG_MODEL, GROQ_FAST_MODEL, COHERE_FAST_MODEL, COHERE_DAILY_BUDGET,
     )
     logger.info(
         "Défis : Gemini Lite en premier (%s)%s | fenêtres d'activité UTC : %s | circuit breaker autonome "
-        "(3 échecs : 30 min, 5 : 2 h, 7 : 6 h, 8 et plus : 12 h puis un seul essai) | budget Gemini %s/jour",
+        "(3 échecs : 30 min, 5 : 2 h, 7 et 8 : 6 h, 9 : 24 h, chaque pause suivie d'un seul essai, 10 : blocage) | budget Gemini %s/jour",
         GEMINI_LITE_MODEL, " puis OpenRouter une fois" if ENABLE_OPENROUTER else ", aucun autre modèle",
         ", ".join(f"{start:02d}-{end % 24:02d}" for start, end in ACTIVE_WINDOWS), PROVIDER_BUDGET["gemini"],
     )
@@ -2596,7 +2787,7 @@ def dakarmind_loop():
             else:
                 if sent:  # créé mais non vérifié : pas un succès complet, on continue en lecture/exploration
                     logger.info("Envoi de ce tour : créé mais non vérifié (compté à part, jamais republié)")
-                if not create_submolt_once():              # CRÉATION de m/ai-lab (activée par défaut), une seule fois
+                if not create_submolt_once():              # CRÉATION de m/ai-lab (désactivée par défaut), une seule fois
                     discover_submolts()                    # DÉCOUVERTE : au plus 1 lecture + 2 abonnements par cycle
         except Exception:
             logger.exception("Erreur dans la boucle principale")
