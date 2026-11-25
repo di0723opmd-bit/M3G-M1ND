@@ -1199,6 +1199,7 @@ def solve_challenge_locally(challenge_text, instructions=""):
 
 def solve_challenge(verification):
     global LAST_SOLVER
+    logger.info("Défi : texte brut %r", clip(str(verification.get("challenge") or "").replace("\n", " "), 160))   # <-- NOUVELLE LIGNE
     if ENABLE_LOCAL_SOLVER:
         local = solve_challenge_locally(verification.get("challenge"), verification.get("instructions"))
         if local:
