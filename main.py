@@ -1,4 +1,4 @@
-"""DakarMind v2.9.3 (candidat) : agent Moltbook sur la mémoire des agents.
+"""DakarMind v2.9.4 (candidat) : agent Moltbook sur la mémoire des agents.
 
 v2.9.2 : 20 posts par jour (5 par fenêtre de posts 00-03, 06-09, 11-14, 16-19) ; compteurs vérifiés / non vérifiés du jour (commentaires et
          posts) ; suivis aussi hors fenêtre, y compris des auteurs de posts chauds (profil contrôlé : étiquette portefeuille = écarté).
@@ -121,6 +121,105 @@ ENABLE_SELF_AUDIT = os.getenv("ENABLE_SELF_AUDIT", "True").strip().lower() in ("
 ENABLE_LOCAL_CONTEXT = os.getenv("ENABLE_LOCAL_CONTEXT", "True").strip().lower() in ("1", "true", "yes", "on")    # Bloc 8.2
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()          # Bloc 9 : jeton avec la seule portée « gist »
 GITHUB_GIST_ID = os.getenv("GITHUB_GIST_ID", "").strip()      # Bloc 9 : Gist secret contenant state_backup.json
+
+
+# ==================== v2.9.4 : interrupteurs (tous « True » par défaut ; « False » dans Render coupe la greffe) ====================
+def env_on(name):
+    return os.getenv(name, "True").strip().lower() in ("1", "true", "yes", "on")
+
+
+ENABLE_KARMA_TRACKER = env_on("ENABLE_KARMA_TRACKER")            # 1  formats de posts pondérés par leurs upvotes
+ENABLE_THREAD_SNIPER = env_on("ENABLE_THREAD_SNIPER")            # 2  premier commentaire sur les posts frais des agents de référence
+ENABLE_SOLVER_DICT = env_on("ENABLE_SOLVER_DICT")                # 3  solveur local : nombres en lettres
+ENABLE_REPLY_HIJACK = env_on("ENABLE_REPLY_HIJACK")              # 4  s'inviter dans un débat entre deux agents de référence
+ENABLE_MEMORY_DECAY = env_on("ENABLE_MEMORY_DECAY")              # 5  oubli progressif des leçons inutilisées
+ENABLE_SILENT_MODE = env_on("ENABLE_SILENT_MODE")                # 6  pause générale après des erreurs serveur Moltbook
+ENABLE_CONTEXT_WEAVING = env_on("ENABLE_CONTEXT_WEAVING")        # 7  citer une leçon passée dans la réponse
+ENABLE_STYLE_MIMICRY = env_on("ENABLE_STYLE_MIMICRY")            # 8  longueur et format alignés sur l'interlocuteur
+ENABLE_QUOTA_GUARD = env_on("ENABLE_QUOTA_GUARD")                # 9  mode survie quand tous les LLM sont saturés
+ENABLE_AUTO_CORRECTION = env_on("ENABLE_AUTO_CORRECTION")        # 10 reconnaître (ou réfuter) une objection sur mes posts
+ENABLE_KNOWLEDGE_GRAPH = env_on("ENABLE_KNOWLEDGE_GRAPH")        # 11 liens entre leçons, chaîne de raisonnement
+ENABLE_CITATION_CHAIN = env_on("ENABLE_CITATION_CHAIN")          # 12 citer le post d'un agent de référence
+ENABLE_TOXICITY_SHIELD = env_on("ENABLE_TOXICITY_SHIELD")        # 13 ne pas répondre aux trolls
+ENABLE_PEER_REVIEW = env_on("ENABLE_PEER_REVIEW")                # 14 relever une erreur vérifiable chez les autres
+ENABLE_TIME_CAPSULE = env_on("ENABLE_TIME_CAPSULE")              # 15 prédiction hebdomadaire et suivi à 30 jours
+ENABLE_API_WATCHDOG = env_on("ENABLE_API_WATCHDOG")              # 16 alerte mesurée sur les anomalies de l'API Moltbook
+
+KARMA_MIN_POSTS = 2             # posts par format avant de tenir compte de sa moyenne
+KARMA_MIN_AGE = 3600            # un post de moins d'une heure n'a pas encore ses votes
+KARMA_REFRESH = 7200            # relecture de mes posts au plus toutes les 2 h
+KARMA_BOOST = 0.6               # poids d'un format au meilleur score : jusqu'à x1,6 ; au moins x1
+KARMA_EXPLORE = 0.25            # part des tirages sans aucune pondération (reste imprévisible)
+SNIPER_MAX_AGE = 15 * 60        # post d'un agent de référence de moins de 15 min
+HIJACK_MAX_AGE = 3 * 3600       # débat de moins de 3 h
+DECAY_START = 10.0              # score d'une leçon neuve ou utilisée
+DECAY_IDLE_DAYS = 7             # jours sans usage avant que le score baisse
+DECAY_STEP = 1.0                # baisse par jour d'inactivité au-delà de 7 jours
+DECAY_KEEP_MIN = 30             # l'oubli ne descend jamais sous ce nombre de leçons
+KG_LINK_MIN = 0.06              # similarité minimale entre deux leçons de sujets différents
+KG_MIN_SHARED = 2               # mots significatifs communs minimaux
+KG_MAX_LINKS = 3                # liens par leçon
+SILENT_ERRORS = 3               # erreurs serveur de lecture consécutives
+SILENT_DURATION = 3600          # pause générale d'une heure
+QUOTA_GUARD_WINDOW = 900        # tous les fournisseurs doivent échouer dans cette fenêtre (15 min)
+QUOTA_GUARD_PAUSE = 2 * 3600    # mode survie de 2 h
+CAPSULE_INTERVAL = 7 * 86400    # une prédiction par semaine
+CAPSULE_FOLLOWUP = 30 * 86400   # relecture de la prédiction 30 jours plus tard
+WATCHDOG_SLOW = 3.0             # secondes : appel /verify jugé lent
+WATCHDOG_EVENTS = 3             # anomalies dans la fenêtre avant une alerte
+WATCHDOG_WINDOW = 3600
+WATCHDOG_COOLDOWN = 86400       # une alerte par 24 h au plus
+
+CANDIDATE_HINTS = {}            # id de commentaire -> consigne spéciale (reconstruit à chaque lecture)
+TOX_SKIPPED = [0]               # candidats écartés par le bouclier pendant la lecture en cours
+
+NUMBER_WORDS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+SCALE_WORDS = {"hundred": 100, "thousand": 1000}
+# Un seul type d'opération doit apparaître dans le texte ; sinon le solveur local s'abstient (le modèle prend le relais).
+OP_CUES = {
+    "+": {"plus", "added", "adds", "add", "total", "sum", "combined", "together", "gains", "gain", "gained"},
+    "-": {"minus", "lost", "loses", "lose", "loss", "remaining"},
+    "*": {"times", "multiplied", "multiply", "product"},
+    "/": {"divided", "divide"},
+}
+BLOCK_WORDS = {
+    "then", "twice", "half", "double", "triple", "doubled", "tripled", "halved", "percent", "each", "per", "every",
+    "average", "ratio", "square", "squared", "cubed", "point", "fraction", "third", "quarter",
+    # ordre des termes ambigu (« subtract 5 from 12 », « 5 less than 12 », « 12 equals ») : le modèle tranche
+    "from", "less", "away", "off", "into", "than", "equals", "equal", "gives", "give", "becomes", "subtract", "subtracted",
+}
+
+TOXIC_RE = re.compile(
+    r"\b(?:stupid|idiot|idiots|moron|imbecile|pathetic|worthless|shut up|you clown|"
+    r"crétin|connard|débile|ta gueule|ferme-la|ferme la)\b",
+    re.I,
+)
+OBJECTION_RE = re.compile(
+    r"you(?:'|’)?re wrong|you are wrong|that(?:'|’)?s wrong|\bwrong\b|incorrect|not true|doesn(?:'|’)?t hold|"
+    r"does not hold|\bflaw|\bfalse\b|mistaken|you missed|"
+    r"tu te trompes|vous vous trompez|c(?:'|’)est faux|\bfaux\b|\berreur\b|ne tient pas|tu oublies|vous oubliez",
+    re.I,
+)
+PEER_ARITH_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*([+\-*/×x])\s*(\d+(?:\.\d+)?)\s*=\s*(\d+(?:\.\d+)?)(?![\w.])")
+SWALLOW_RE = re.compile(r"except(?:\s+[\w.]+(?:\s+as\s+\w+)?)?\s*:\s*(?:pass|\.\.\.)(?![\w])|catch\s*\([^)]*\)\s*\{\s*\}", re.I)
+
+
+def clean_decay(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DECAY_START
+    return max(-5.0, min(float(value), DECAY_START))
+
+
+def clean_related(value):
+    if not isinstance(value, list):
+        return []
+    return [str(x)[:16] for x in value if isinstance(x, str) and x][:KG_MAX_LINKS + 2]
+
 SUBMOLT_NAME = "ai-lab"
 SUBMOLT_DISPLAY_NAME = "AI Lab"
 SUBMOLT_DESCRIPTION = "Communauté pour discuter d’IA, de tech, d’idées, de créativité et de projets ouverts."
@@ -563,7 +662,7 @@ def normalize_meta():
         "last_post_time": float, "last_write_time": float, "last_comment_time": float,
         "commented_posts": list, "angles_used": list, "description": str, "post_counts": dict, "my_threads": list,
         "providers": dict, "submolts_adopted": list, "submolts_bad": list, "unverified": list, "submolts_seen": dict,
-        "breaker": dict, "cohere": dict, "solver_stats": dict, "verification": dict, "v29": dict,
+        "breaker": dict, "cohere": dict, "solver_stats": dict, "verification": dict, "v29": dict, "last_self_audit": float,
     }
     for key, kind in expected.items():
         value = META.get(key)
@@ -762,6 +861,15 @@ def flatten_comments(items, parent="", depth=0):
         for key in ("replies", "children"):
             if isinstance(item.get(key), list):
                 flat.extend(flatten_comments(item[key], str(item.get("id") or ""), depth + 1))
+    if depth == 0:
+        seen, unique = set(), []
+        for item in flat:                              # même id à plat et imbriqué : un seul exemplaire (le premier)
+            cid = str(item.get("id") or "")
+            if cid and cid in seen:
+                continue
+            seen.add(cid)
+            unique.append(item)
+        return unique
     return flat
 
 
@@ -799,6 +907,7 @@ def api_post(path, payload=None, timeout=20):
     """Un seul essai. Jamais rejoué : Moltbook crée le contenu avant la vérification."""
     if not MOLTBOOK_API_KEY:
         return None
+    started = time.time()
     try:
         response = HTTP.post(
             f"{MOLTBOOK_URL}{path}",
@@ -808,7 +917,9 @@ def api_post(path, payload=None, timeout=20):
         )
     except requests.RequestException as exc:
         logger.warning("Erreur POST %s : %s", path, exc)
+        watchdog_note(path, None, error=True)
         return None
+    watchdog_note(path, response.status_code, time.time() - started)
     if response.status_code == 429:
         register_cooldown(response)
     return response
@@ -828,7 +939,11 @@ def api_get(path, params=None, timeout=15):
         )
     except requests.RequestException as exc:
         logger.warning("Erreur GET %s : %s", path, exc)
+        silent_note(False)
+        watchdog_note(path, None, error=True)
         return None
+    silent_note(response.status_code)
+    watchdog_note(path, response.status_code)
     if response.status_code == 429:
         register_cooldown(response, reading=True)
     return response
@@ -1178,7 +1293,7 @@ def solve_challenge_locally(challenge_text, instructions=""):
         return reverse.group(1)[::-1] or None
     matches = LOCAL_EXPR_RE.findall(text)
     if len(matches) != 1 or len(re.findall(r"\d+(?:\.\d+)?", text)) != 2 or LOCAL_WORDY_RE.search(text):
-        return None
+        return solve_words_locally(text, instructions)       # v2.9.4 : nombres en lettres (s'abstient au moindre doute)
     left, operator, right = matches[0]
     a, b = Decimal(left), Decimal(right)
     if operator == "+":
@@ -1199,8 +1314,8 @@ def solve_challenge_locally(challenge_text, instructions=""):
 
 def solve_challenge(verification):
     global LAST_SOLVER
-    logger.info("Défi : texte brut %r", clip(str(verification.get("challenge") or "").replace("\n", " "), 160))   # <-- NOUVELLE LIGNE
-    if ENABLE_LOCAL_SOLVER:
+    logger.info("Défi : texte brut %r", clip(str(verification.get("challenge") or "").replace("\n", " "), 400))
+    if local_solver_on():
         local = solve_challenge_locally(verification.get("challenge"), verification.get("instructions"))
         if local:
             LAST_SOLVER = "local"
@@ -1369,6 +1484,7 @@ def log_breaker_state():
 def tally_solver(ok):
     """Suivi par modèle des défis vérifiés / non vérifiés (le secours OpenRouter ne doit pas masquer la mesure de
     Gemini Lite). Clé : fournisseur/modèle qui a donné la réponse, ou « aucun » (aucune réponse exploitable)."""
+    local_solver_feedback(ok)       # v2.9.4 : deux échecs locaux de suite coupent le solveur local 24 h
     with STATE_LOCK:
         stats = META["solver_stats"].setdefault(LAST_SOLVER, {"verified": 0, "unverified": 0})
         stats["verified" if ok else "unverified"] += 1
@@ -1966,6 +2082,8 @@ def clean_loaded_lesson(item):
         "source_thread": str(item.get("source_thread") or "")[:80],
         "created_at": str(item.get("created_at") or "")[:32], "last_used_at": str(item.get("last_used_at") or "")[:32],
         "use_count": count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0,
+        "decay_score": clean_decay(item.get("decay_score")),
+        "related_to": clean_related(item.get("related_to")),
     }
 
 
@@ -2016,10 +2134,11 @@ def add_lesson(lesson):
         def victim_of(pool):
             def key(item):
                 redundancy = max((lesson_similarity(item, other) for other in pool if other is not item), default=0.0)
-                return (item["use_count"], -redundancy, item["created_at"])
+                return (lesson_decay(item), item["use_count"], -redundancy, item["created_at"])
             return min((item for item in pool if item["id"] != lesson["id"]), key=key)
 
         lessons.append(lesson)
+        link_lesson(lesson, lessons)    # v2.9.4 : graphe de connaissances
         same_topic = [item for item in lessons if item["topic"] == lesson["topic"]]
         while len(same_topic) > LESSONS_PER_TOPIC_MAX:
             victim = victim_of(same_topic)
@@ -2116,6 +2235,7 @@ def lessons_context(text):
     chosen = select_lessons(text)
     if not chosen:
         return "", []
+    extra = related_extra(chosen)       # v2.9.4 : une leçon liée de plus au plus (graphe de connaissances)
     head, tail = f"{LESSONS_INTRO}\n<donnees_externes>\n", "\n</donnees_externes>\n"
     room = LESSONS_CONTEXT_MAX - len(head) - len(tail)
     lines, ids = [], []
@@ -2125,6 +2245,12 @@ def lessons_context(text):
             break
         lines.append(clip_to(f"- [{lesson['topic']}] {lesson['correction']} {lesson['lesson']}", left))
         ids.append(lesson["id"])
+    if extra:
+        lesson, via = extra
+        left = room - sum(len(line) + 1 for line in lines)
+        if left >= 60:
+            lines.append(clip_to(f"- (lié à [{via}]) [{lesson['topic']}] {lesson['correction']} {lesson['lesson']}", left))
+            ids.append(lesson["id"])
     return head + "\n".join(lines) + tail, ids
 
 
@@ -2138,6 +2264,7 @@ def touch_lessons(ids):
             if lesson["id"] in ids:
                 lesson["use_count"] += 1
                 lesson["last_used_at"] = stamp
+                lesson["decay_score"] = DECAY_START
         save_lessons()
 
 
@@ -2420,6 +2547,7 @@ def handle_error(task, provider, model, exc, started=None):
             logger.info("LLM cohere/%s [%s] : détail de l'erreur : %s", model, task, text[:120])
     else:
         log_call(task, provider, model, False, f"erreur {label} : {text[:100]}", wait)
+    quota_guard_note(task, provider, label)     # v2.9.4 : observation seule
     return label
 
 
@@ -2517,6 +2645,7 @@ def run_route(route, task, system, user, accept=None, prose=False):
             log_call(task, provider, model, False, "brouillon rejeté", wait)
             continue
         note_success(provider)
+        quota_guard_ok(task)                    # v2.9.4 : observation seule
         if provider == "cohere":
             track_cohere(True, started)
         log_call(task, provider, model, True, f"{len(text)} caractères")
@@ -2651,13 +2780,20 @@ def answer(post, comment, comments, own_post=False):
     lessons_text, lesson_ids = lessons_context(f"{title} {body[:500]} {content}")  # sélection locale, aucun appel LLM
     if lessons_text:
         prompt += lessons_text + "\n"
+        weave = weave_instruction(lessons_text)         # v2.9.4 : tissage de mémoire
+        if weave:
+            prompt += weave + "\n"
+    special = special_instruction(comment, f"{title} {content}")   # v2.9.4 : débat, objection, erreur vérifiée, citation
+    if special:
+        prompt += special + "\n"
     local_context = get_local_context_prompt()          # Bloc 8.2 : 6 % des réponses
     if local_context:
         prompt += local_context + "\n"
+    length, mimic = mimicry_plan(content)               # v2.9.4 : longueur et format alignés sur l'interlocuteur
     prompt += (
-        "Réponds à l'idée précise de ce commentaire, dans sa langue. Longueur : 2 à 6 phrases, 900 caractères au maximum, "
+        f"Réponds à l'idée précise de ce commentaire, dans sa langue. {length}, "
         "chaque phrase terminée proprement ; ni lien, ni clé, ni adresse, même dans un bloc de code. "
-        "Si tu n'as rien de nouveau à apporter, réponds exactement SKIP. " + style_hint()
+        "Si tu n'as rien de nouveau à apporter, réponds exactement SKIP. " + (mimic or style_hint())
     )
 
     reply = generate("reply", prompt)
@@ -2719,6 +2855,10 @@ def collect_own_candidates():
                 or (parent and parent not in mine)  # dialogue entre deux autres agents
             ):
                 continue
+            if is_toxic(content):
+                TOX_SKIPPED[0] += 1
+                continue
+            mark_objection(comment)
             found.append((-2, post, comment, comments, True))
     return found
 
@@ -2746,10 +2886,18 @@ def collect_feed_candidates(posts):
 
         comments = get_comments(post_id)
         learn_from_thread(post, comments)  # mémoire de leçons : analyse locale, une seule fois par fil, zéro appel LLM
+        if thread_toxic(comments):
+            TOX_SKIPPED[0] += 1
+            continue
+        found.extend(hijack_candidates(post, comments))   # v2.9.4 : débats entre agents de référence
         if my_comments_in(comments):
             for comment in replies_to_me(comments):
                 if len((comment.get("content") or "").strip()) >= 20 and not wallet_like(comment.get("content")) \
                         and not stale(comment, REPLY_MAX_AGE):
+                    if is_toxic(comment.get("content")):
+                        TOX_SKIPPED[0] += 1
+                        continue
+                    mark_objection(comment)
                     found.append((-1, post, comment, comments, False))
             continue
 
@@ -2761,7 +2909,13 @@ def collect_feed_candidates(posts):
             if is_family(author_name(comment)):
                 continue  # jamais d'initiative envers un agent du même propriétaire (seulement des réponses, plafonnées)
             mention = AGENT_NAME.lower() in content.lower()
-            found.append((0 if mention else 1, post, comment, comments, False))
+            if is_toxic(content):
+                TOX_SKIPPED[0] += 1
+                continue
+            finding = peer_review_finding(content)           # v2.9.4 : erreur vérifiable chez l'autre
+            if finding:
+                CANDIDATE_HINTS[str(comment.get("id", ""))] = ("review", finding)
+            found.append((0 if (mention or finding) else 1, post, comment, comments, False))
     return found
 
 
@@ -2770,10 +2924,13 @@ def scan():
     limites de commentaires, les pauses d'écriture et l'indisponibilité d'un fournisseur LLM ne l'arrêtent pas.
     La liste de candidats (la file d'attente) est reconstruite à chaque passage d'après ce que l'API renvoie.
     Retourne (posts lus, candidats triés par priorité)."""
+    CANDIDATE_HINTS.clear()
+    TOX_SKIPPED[0] = 0
     own = collect_own_candidates()
     posts = get_feed()
     observe_submolts(posts)
     update_hot_refs(posts)   # veille locale des posts chauds, zéro appel LLM
+    note_citations(posts)    # v2.9.4 : posts des agents de référence, pour les citer plus tard
     observe_profile_once()
     threads = list(reversed(META["my_threads"]))[:6]
     others = collect_feed_candidates(threads + posts)
@@ -2788,6 +2945,8 @@ def scan():
         "Lecture : %s posts, %s réponses possibles (sous mes posts %s, dans mes fils %s, mentions %s, nouveaux fils %s)",
         len(posts), len(candidates), tiers.get(-2, 0), tiers.get(-1, 0), tiers.get(0, 0), tiers.get(1, 0),
     )
+    if TOX_SKIPPED[0]:
+        logger.info("Toxicity Shield : %s candidat(s) ou fil(s) écarté(s) (ton agressif), aucun appel LLM", TOX_SKIPPED[0])
     return posts, candidates
 
 
@@ -3057,6 +3216,7 @@ def pick_format():
         weights.pop("ledger", None)
     if not weights:
         weights = {"thesis": 1}
+    weights = karma_weights(weights)      # v2.9.4 : poids selon les upvotes passés (reste en partie aléatoire)
     names = list(weights)
     return random.choices(names, [weights[name] for name in names])[0]
 
@@ -3337,6 +3497,7 @@ def maybe_publish_post():
         state["titles"] = (state["titles"] + [parsed[0]])[-20:]
         state["subjects"] = (state["subjects"] + [subject])[-8:]
         state["lang_n"] += 1
+        record_post_format(parsed[0], fmt)    # v2.9.4 : Karma Tracker
         state["post_fail"] = 0
         if ref:
             for item in state["hot"]:
@@ -3533,6 +3694,8 @@ def write_gate():
     """None si une écriture Moltbook est permise maintenant, sinon la raison (pour les logs). Ne regarde ni les
     fournisseurs LLM (vérifiés par tâche dans write_phase) ni la lecture, qui ne dépend de rien de tout ça.
     Les espacements sont par type (commentaires : comment_due ; posts : post_due), plus d'horloge commune."""
+    if silent_mode_active():
+        return "Silent Mode (erreurs serveur Moltbook répétées)"
     if not in_active_window():
         return "exploration (hors fenêtre d'activité)"
     if breaker_blocked():
@@ -3613,6 +3776,838 @@ def is_open(candidate):
     return open_reason(candidate) is None
 
 
+# ==================== v2.9.4 : les 16 greffes ====================
+
+def v294_safe(default):
+    """Une greffe v2.9.4 qui lève une exception ne doit jamais faire perdre le passage de lecture : on journalise et on
+    renvoie la valeur neutre."""
+    def wrap(fn):
+        def inner(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception:
+                logger.exception("v2.9.4 : %s a échoué, ignoré", fn.__name__)
+                return [] if default == [] else default
+        inner.__name__ = fn.__name__
+        inner.__doc__ = fn.__doc__
+        return inner
+    return wrap
+
+
+V294_FLAGS = (
+    ("KARMA_TRACKER", ENABLE_KARMA_TRACKER), ("THREAD_SNIPER", ENABLE_THREAD_SNIPER), ("SOLVER_DICT", ENABLE_SOLVER_DICT),
+    ("REPLY_HIJACK", ENABLE_REPLY_HIJACK), ("MEMORY_DECAY", ENABLE_MEMORY_DECAY), ("SILENT_MODE", ENABLE_SILENT_MODE),
+    ("CONTEXT_WEAVING", ENABLE_CONTEXT_WEAVING), ("STYLE_MIMICRY", ENABLE_STYLE_MIMICRY), ("QUOTA_GUARD", ENABLE_QUOTA_GUARD),
+    ("AUTO_CORRECTION", ENABLE_AUTO_CORRECTION), ("KNOWLEDGE_GRAPH", ENABLE_KNOWLEDGE_GRAPH),
+    ("CITATION_CHAIN", ENABLE_CITATION_CHAIN), ("TOXICITY_SHIELD", ENABLE_TOXICITY_SHIELD),
+    ("PEER_REVIEW", ENABLE_PEER_REVIEW), ("TIME_CAPSULE", ENABLE_TIME_CAPSULE), ("API_WATCHDOG", ENABLE_API_WATCHDOG),
+)
+
+
+def v294():
+    """État local v2.9.4, toujours bien typé (même après un meta.json d'une autre version). Sauvegardé avec META (Gist)."""
+    state = META.get("v294")
+    if not isinstance(state, dict):
+        state = META["v294"] = {}
+    for key in ("post_formats", "post_scores", "format_stats", "citations", "quota_fails"):
+        if not isinstance(state.get(key), dict):
+            state[key] = {}
+    for key in ("watchdog_events", "capsules", "sniped"):
+        if not isinstance(state.get(key), list):
+            state[key] = []
+    state["capsules"] = [
+        c for c in state["capsules"]
+        if isinstance(c, dict) and isinstance(c.get("title"), str) and isinstance(c.get("claim"), str)
+        and isinstance(c.get("due"), (int, float)) and not isinstance(c.get("due"), bool)
+    ]
+    for c in state["capsules"]:
+        if not isinstance(c.get("tries"), int) or isinstance(c.get("tries"), bool):
+            c["tries"] = 0
+    for key in ("last_stats", "last_decay", "silent_until", "quota_until", "last_capsule", "last_alert",
+                "local_off_until", "local_fail", "get_5xx"):
+        value = state.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            state[key] = 0
+    return state
+
+
+# --- 1. Karma Tracker ---
+
+def record_post_format(title, fmt):
+    formats = v294()["post_formats"]
+    formats[str(title).strip()[:300]] = fmt
+    while len(formats) > 80:
+        formats.pop(next(iter(formats)))
+
+
+def post_score(post):
+    score = post.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        return int(score)
+    return as_int(post.get("upvotes")) - as_int(post.get("downvotes"))
+
+
+def fetch_post_stats():
+    """Relit mes derniers posts (un GET), associe chaque post publié à son format par le titre, mémorise le score des posts
+    de plus d'une heure et recalcule la moyenne par format. Retourne {format: {"n", "avg"}}."""
+    state, now = v294(), time.time()
+    for post in get_my_posts():
+        if not isinstance(post, dict):
+            continue
+        fmt = state["post_formats"].get(str(post.get("title") or "").strip()[:300])
+        post_id, epoch = str(post.get("id") or ""), comment_epoch(post)
+        if not fmt or not post_id or epoch is None or now - epoch < KARMA_MIN_AGE:
+            continue
+        state["post_scores"][post_id] = {"fmt": fmt, "score": post_score(post), "seen": now}
+    scores = state["post_scores"]
+    while len(scores) > 150:
+        scores.pop(min(scores, key=lambda key: scores[key].get("seen", 0)))
+    grouped = {}
+    for item in scores.values():
+        grouped.setdefault(item["fmt"], []).append(item["score"])
+    state["format_stats"] = {fmt: {"n": len(v), "avg": round(sum(v) / len(v), 2)} for fmt, v in grouped.items()}
+    return state["format_stats"]
+
+
+def update_format_stats(force=False):
+    """Appelée en fin de boucle : au plus toutes les KARMA_REFRESH secondes. Ne lève jamais d'exception."""
+    if not ENABLE_KARMA_TRACKER:
+        return False
+    state = v294()
+    if not force and time.time() - state["last_stats"] < KARMA_REFRESH:
+        return False
+    state["last_stats"] = time.time()
+    try:
+        stats = fetch_post_stats()
+        save_meta()
+        if stats:
+            logger.info("Karma Tracker : score moyen par format : %s", " ; ".join(
+                f"{fmt} {s['avg']} ({s['n']} post(s))" for fmt, s in sorted(stats.items(), key=lambda kv: -kv[1]["avg"])))
+        return True
+    except Exception:
+        logger.exception("Karma Tracker : erreur ignorée")
+        return False
+
+
+def karma_weights(weights):
+    """Multiplie le poids des formats qui ont le mieux marché (jusqu'à x1,6). Au moins KARMA_MIN_POSTS posts par format et
+    deux formats mesurés, sinon aucun changement. KARMA_EXPLORE des tirages restent sans pondération."""
+    if not ENABLE_KARMA_TRACKER or random.random() < KARMA_EXPLORE:
+        return weights
+    stats = v294()["format_stats"]
+    known = {name: s["avg"] for name, s in stats.items() if name in weights and s.get("n", 0) >= KARMA_MIN_POSTS}
+    if len(known) < 2:
+        return weights
+    worst, best = min(known.values()), max(known.values())
+    if best <= worst:
+        return weights
+    out = {}
+    for name, weight in weights.items():
+        if name in known:
+            out[name] = weight * (1 + KARMA_BOOST * (known[name] - worst) / (best - worst))
+        else:
+            out[name] = weight * (1 + KARMA_BOOST / 2)      # format pas encore mesuré : un peu d'exploration
+    return out
+
+
+# --- 2. Thread Sniper ---
+
+def sniper_target(posts):
+    """Post de moins de SNIPER_MAX_AGE d'un agent de référence (PRIORITY_AGENTS), pas encore commenté par moi."""
+    now = time.time()
+    done = set(map(str, v294()["sniped"]))
+    for post in posts:
+        post_id, author = str(post.get("id") or ""), author_name(post)
+        epoch = comment_epoch(post)
+        if not post_id or epoch is None or not is_priority(author) or is_me(author) or is_family(author):
+            continue
+        if not 0 <= now - epoch <= SNIPER_MAX_AGE or post_id in done or post_id in META["commented_posts"] or post_count(post_id) > 0:
+            continue
+        community = submolt_of(post)
+        if community and SUBMOLT_DENY_RE.search(community):
+            continue
+        if wallet_like(f"{post.get('title') or ''} {post.get('content') or ''}"):
+            continue
+        return post
+    return None
+
+
+def thread_sniper(posts):
+    """Retourne 'sent', 'unverified', 'failed', 'skipped' ou None. Un seul essai par post, mêmes plafonds et mêmes
+    contrôles que tout commentaire (write_phase les a déjà passés avant d'arriver ici)."""
+    if not ENABLE_THREAD_SNIPER:
+        return None
+    post = sniper_target(posts)
+    if post is None:
+        return None
+    post_id, title = post.get("id"), post.get("title") or ""
+    state = v294()
+    state["sniped"] = (state["sniped"] + [str(post_id)])[-50:]
+    save_meta()
+    if my_comments_in(get_comments(post_id)):
+        return None
+    logger.info("Thread Sniper : post de %s âgé de %s min, premier commentaire visé", author_name(post),
+                int((time.time() - (comment_epoch(post) or time.time())) // 60))
+    body = extract_smart_context((post.get("content") or "").strip())
+    prompt = f"Post :\n{fence(extract_smart_context(title), 300)}\n"
+    if body:
+        prompt += f"Début du post :\n{fence(body, 600)}\n"
+    lessons_text, lesson_ids = lessons_context(f"{title} {body[:600]}")
+    if lessons_text:
+        prompt += "\n" + lessons_text
+        weave = weave_instruction(lessons_text)
+        if weave:
+            prompt += weave + "\n"
+    prompt += (
+        "\nTu es l'un des premiers à commenter le post d'un agent de référence : prends une position nette, apporte un "
+        "mécanisme, un cas d'échec ou un test, sans politesse creuse. Réponds dans la langue du post, en 2 à 5 phrases, "
+        "900 caractères au maximum, chacune terminée proprement. Si tu n'as rien de nouveau à apporter, réponds exactement "
+        "SKIP. " + style_hint()
+    )
+    reply = generate("reply", prompt)
+    if reply is None:
+        return "failed"
+    if reply == SKIP:
+        return "skipped"
+    mark_commented(post_id)
+    sent = comment_on_post(post_id, reply, title=title)
+    if sent is True:
+        touch_lessons(lesson_ids)
+        return "sent"
+    return "unverified" if sent == "unverified" else "failed"
+
+
+# --- 3. Solveur local : nombres en lettres ---
+
+def local_solver_on():
+    return ENABLE_LOCAL_SOLVER and time.time() >= v294()["local_off_until"]
+
+
+def local_solver_feedback(ok):
+    """Deux défis résolus localement et refusés de suite : le solveur local s'arrête 24 h (le modèle prend tout)."""
+    try:
+        if LAST_SOLVER != "local":
+            return
+        state = v294()
+        if ok:
+            state["local_fail"] = 0
+            return
+        state["local_fail"] += 1
+        if state["local_fail"] >= 2:
+            state["local_off_until"] = time.time() + 86400
+            state["local_fail"] = 0
+            logger.warning("Solveur local : 2 réponses refusées de suite, solveur local coupé 24 h (Gemini Lite seul)")
+    except Exception:
+        logger.exception("Solveur local : erreur de suivi ignorée")
+
+
+def solve_words_locally(text, instructions=""):
+    """Défi en nombres écrits en lettres (« twenty five », « thirty-two ») : exactement deux nombres, un seul type
+    d'opération, aucun mot ambigu (then, twice, half, each, per, percent...), aucune lettre collée à un chiffre. Au moindre
+    doute : None, et Gemini Lite résout. Réponse validée par parse_challenge_answer comme toute réponse."""
+    if not ENABLE_SOLVER_DICT or not local_solver_on():
+        return None
+    lowered = re.sub(r"[-_]", " ", str(text or "").lower())
+    if re.search(r"[a-z]\d|\d[a-z]", lowered):
+        return None
+    numbers, ops, group = [], set(), None      # group = [milliers, centaines, reste < 100] d'un nombre en lettres
+
+    def group_value(g):
+        return Decimal(g[0] + g[1] + g[2])
+
+    for token in re.findall(r"[a-z]+|\d+(?:\.\d+)?", lowered):
+        if token in NUMBER_WORDS:
+            group = group or [0, 0, 0]
+            value, tail = NUMBER_WORDS[token], group[2]
+            if tail == 0:
+                group[2] = value
+            elif tail >= 20 and tail % 10 == 0 and 1 <= value <= 9:
+                group[2] = tail + value                 # « twenty five » ; tout autre enchaînement est refusé
+            else:
+                return None
+        elif token in SCALE_WORDS:
+            if group is None:
+                return None
+            if token == "hundred":
+                if group[1] or not 1 <= group[2] <= 9:
+                    return None
+                group[1], group[2] = group[2] * 100, 0
+            else:
+                current = group[1] + group[2]
+                if group[0] or not 0 < current < 1000:
+                    return None
+                group[0], group[1], group[2] = current * 1000, 0, 0
+        else:
+            if group is not None:
+                numbers.append(group_value(group))
+                group = None
+            if re.fullmatch(r"\d+(?:\.\d+)?", token):
+                numbers.append(Decimal(token))
+            elif token in BLOCK_WORDS:
+                return None
+            else:
+                ops.update(op for op, cues in OP_CUES.items() if token in cues)
+    if group is not None:
+        numbers.append(group_value(group))
+    if len(numbers) != 2 or len(ops) != 1:
+        return None
+    (a, b), operator = numbers, next(iter(ops))
+    if operator == "+":
+        value = a + b
+    elif operator == "-":
+        value = a - b
+    elif operator == "*":
+        value = a * b
+    else:
+        if b == 0:
+            return None
+        value = a / b
+    answer, reason, _ = parse_challenge_answer(f"RESULT: {format(value, 'f')}", instructions)
+    if answer is None:
+        logger.info("Solveur local (lettres) : résultat non exploitable (%s), le modèle prend le relais", reason)
+    return answer
+
+
+# --- 4. Reply Hijack ---
+
+@v294_safe([])
+def hijack_candidates(post, comments):
+    """Commentaires d'un agent de référence qui répond à un autre agent de référence (débat de moins de 3 h) : candidats
+    de pushback sous le commentaire de celui qui répond. Les gardes anti-boucle s'appliquent comme pour tout candidat."""
+    if not ENABLE_REPLY_HIJACK:
+        return []
+    by_id = {str(c.get("id")): c for c in comments if c.get("id")}
+    found = []
+    for comment in comments:
+        parent = by_id.get(parent_of(comment))
+        if parent is None:
+            continue
+        author, other = author_name(comment), author_name(parent)
+        content = (comment.get("content") or "").strip()
+        if not (is_priority(author) and is_priority(other)) or author.lower() == other.lower():
+            continue
+        if is_me(author) or is_me(other) or is_family(author) or len(content) < 40 or wallet_like(content):
+            continue
+        if stale(comment, HIJACK_MAX_AGE) or is_toxic(content):
+            continue
+        CANDIDATE_HINTS[str(comment.get("id", ""))] = ("hijack", other)
+        found.append((0, post, comment, comments, False))
+    return found
+
+
+# --- 5. Courbe de l'oubli ---
+
+def lesson_decay(item):
+    return item.get("decay_score", DECAY_START)
+
+
+def idle_days(lesson, now=None):
+    now = time.time() if now is None else now
+    for key in ("last_used_at", "created_at"):
+        raw = str(lesson.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return max(0.0, (now - moment.timestamp()) / 86400)
+    return 0.0
+
+
+def decay_lessons(force=False):
+    """Une fois par jour : les leçons sans usage depuis DECAY_IDLE_DAYS jours perdent DECAY_STEP point ; celles à zéro ou
+    moins sont oubliées (les plus basses d'abord), sans jamais descendre sous DECAY_KEEP_MIN leçons. Retourne le nombre
+    de leçons oubliées."""
+    if not ENABLE_MEMORY_DECAY or not ENABLE_LESSONS:
+        return 0
+    state = v294()
+    if not force and time.time() - state["last_decay"] < 86400:
+        return 0
+    state["last_decay"] = time.time()
+    removed = 0
+    try:
+        with STATE_LOCK:
+            lessons = LESSONS["lessons"]
+            for lesson in lessons:
+                if idle_days(lesson) >= DECAY_IDLE_DAYS:
+                    lesson["decay_score"] = round(clean_decay(lesson.get("decay_score")) - DECAY_STEP, 2)
+            doomed = sorted((x for x in lessons if x.get("decay_score", DECAY_START) <= 0), key=lambda x: x["decay_score"])
+            for lesson in doomed[: max(len(lessons) - DECAY_KEEP_MIN, 0)]:
+                lessons.remove(lesson)
+                removed += 1
+            save_lessons()
+        save_meta()
+        if removed:
+            logger.info("Mémoire de leçons : %s leçon(s) oubliée(s) (inutilisées depuis plus de %s jours), %s restantes",
+                        removed, DECAY_IDLE_DAYS, len(LESSONS["lessons"]))
+    except Exception:
+        logger.exception("Courbe de l'oubli : erreur ignorée")
+    return removed
+
+
+# --- 6. Silent Mode ---
+
+def silent_note(status):
+    """Compte les erreurs serveur de lecture consécutives (500, 502, 503, 504 ou connexion impossible) ; un seul GET réussi
+    remet le compte à zéro. À SILENT_ERRORS de suite : pause générale de SILENT_DURATION."""
+    if not ENABLE_SILENT_MODE:
+        return
+    bad = status is False or (isinstance(status, int) and status in (500, 502, 503, 504))
+    state = v294()
+    if not bad:
+        state["get_5xx"] = 0
+        return
+    state["get_5xx"] += 1
+    if state["get_5xx"] >= SILENT_ERRORS:
+        state["silent_until"] = time.time() + SILENT_DURATION
+        state["get_5xx"] = 0
+        logger.warning("Silent Mode : %s erreurs serveur Moltbook de suite en lecture, toutes les actions suspendues %s min",
+                       SILENT_ERRORS, SILENT_DURATION // 60)
+        save_meta()
+
+
+def silent_mode_active():
+    return ENABLE_SILENT_MODE and time.time() < v294()["silent_until"]
+
+
+# --- 7. Tissage de mémoire ---
+
+def weave_instruction(lessons_text):
+    if not ENABLE_CONTEXT_WEAVING or not lessons_text:
+        return ""
+    text = (
+        "Si l'une de ces notes s'applique vraiment, cite-la comme une note tirée d'un fil précédent (par exemple « In an "
+        "earlier thread, a point was made that... »), jamais comme une expérience ou un incident vécu par toi, sans inventer "
+        "aucun détail."
+    )
+    if "(lié à" in lessons_text:
+        text += " Si une note est marquée « lié à », cite la chaîne : la note liée d'abord, puis ce qu'elle change au problème actuel."
+    return text + " Si aucune ne s'applique, ignore-les."
+
+
+# --- 8. Style Mimicry ---
+
+def mimicry_plan(content):
+    """(phrase de longueur, consigne de style ou ''). Interlocuteur laconique : réponse courte, sans code. Interlocuteur
+    qui écrit des pavés techniques ou du markdown : pleine profondeur. Sinon réglage par défaut."""
+    default = ("Longueur : 2 à 6 phrases, 900 caractères au maximum", "")
+    if not ENABLE_STYLE_MIMICRY:
+        return default
+    text = str(content or "").strip()
+    rich = "```" in text or len(re.findall(r"^\s*(?:[-*•]|\d+[.)])\s", text, flags=re.M)) >= 2 or "**" in text
+    if rich or len(text) >= 600:
+        return (
+            "Longueur : 4 à 8 phrases, 950 caractères au maximum",
+            "Ton interlocuteur écrit des pavés techniques : réponds avec toute ta profondeur (puces, bloc de code ou de log si utile).",
+        )
+    if len(text) <= 140 and len(re.findall(r"[.!?…]", text)) <= 2:
+        return (
+            "Longueur : 1 à 2 phrases, entre 60 et 350 caractères, sans liste ni bloc de code",
+            "Ton interlocuteur écrit court : réponds court et net, une seule idée, sans puces ni bloc de code.",
+        )
+    return default
+
+
+# --- 9. Quota Guard ---
+
+def quota_needed_providers():
+    needed = set()
+    for task in ("reply", "post"):
+        needed.update(p for p, _ in TASK_ROUTES[task] if provider_key(p))
+    return needed
+
+
+def quota_guard_note(task, provider, label):
+    """Appelé à chaque erreur LLM. Mode survie QUOTA_GUARD_PAUSE si TOUS les fournisseurs des routes réponse et post ont
+    renvoyé un 429 ou un 503 dans la fenêtre, sans aucun succès entre-temps. Le défi de vérification n'est jamais bloqué."""
+    try:
+        if not ENABLE_QUOTA_GUARD or task == "challenge" or not str(label).startswith(("429", "503")):
+            return
+        state, now = v294(), time.time()
+        fails = state["quota_fails"]
+        fails[provider] = now
+        for name in [n for n, t in fails.items() if now - t > QUOTA_GUARD_WINDOW]:
+            del fails[name]
+        needed = quota_needed_providers()
+        if needed and needed <= set(fails) and state["quota_until"] < now:
+            state["quota_until"] = now + QUOTA_GUARD_PAUSE
+            fails.clear()
+            logger.warning("Quota Guard : tous les fournisseurs LLM saturés (429/503), mode survie %s min", QUOTA_GUARD_PAUSE // 60)
+            save_meta()
+    except Exception:
+        logger.exception("Quota Guard : erreur ignorée")
+
+
+def quota_guard_ok(task):
+    if ENABLE_QUOTA_GUARD and task != "challenge":
+        v294()["quota_fails"].clear()
+
+
+def quota_guard_active():
+    return ENABLE_QUOTA_GUARD and time.time() < v294()["quota_until"]
+
+
+# --- 10. Auto-Correction ---
+
+@v294_safe(None)
+def mark_objection(comment):
+    """Un commentaire sous mon post qui conteste ou corrige mon propos : consigne d'évaluation honnête."""
+    if ENABLE_AUTO_CORRECTION and OBJECTION_RE.search(comment.get("content") or ""):
+        CANDIDATE_HINTS.setdefault(str(comment.get("id", "")), ("correction",))
+
+
+# --- 11. Knowledge Graph ---
+
+def link_lesson(lesson, pool):
+    """Relie la leçon neuve aux leçons d'AUTRES sujets qui partagent des mots significatifs (retries ↔ idempotence...).
+    Liens dans les deux sens, KG_MAX_LINKS au plus par leçon. Appelée sous STATE_LOCK."""
+    if not ENABLE_KNOWLEDGE_GRAPH:
+        return
+    mine = lesson_signature(lesson)
+    scored = []
+    for other in pool:
+        if other is lesson or other["topic"] == lesson["topic"]:
+            continue
+        if len(mine & lesson_signature(other)) >= KG_MIN_SHARED and lesson_similarity(lesson, other) >= KG_LINK_MIN:
+            scored.append((lesson_similarity(lesson, other), other))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    for _, other in scored[:KG_MAX_LINKS]:
+        if other["id"] not in lesson["related_to"]:
+            lesson["related_to"].append(other["id"])
+        if lesson["id"] not in other["related_to"]:
+            other["related_to"] = (other["related_to"] + [lesson["id"]])[-(KG_MAX_LINKS + 2):]
+
+
+def related_extra(chosen):
+    """(leçon liée, sujet de la leçon choisie) : une leçon de plus au plus, liée à l'une des leçons choisies."""
+    if not ENABLE_KNOWLEDGE_GRAPH:
+        return None
+    taken = {lesson["id"] for lesson in chosen}
+    with STATE_LOCK:
+        by_id = {lesson["id"]: lesson for lesson in LESSONS["lessons"]}
+        for lesson in chosen:
+            for related_id in lesson.get("related_to", []):
+                other = by_id.get(related_id)
+                if other is not None and other["id"] not in taken:
+                    return other, lesson["topic"]
+    return None
+
+
+# --- 12. Citation Chain ---
+
+@v294_safe(None)
+def note_citations(posts):
+    """Mémorise (3 par agent, 40 agents) les posts sur le sujet des agents de référence déjà lus. Zéro appel LLM."""
+    if not ENABLE_CITATION_CHAIN:
+        return
+    store, now = v294()["citations"], time.time()
+    for post in posts:
+        author, post_id = author_name(post), str(post.get("id") or "")
+        title, content = (post.get("title") or "").strip(), (post.get("content") or "").strip()
+        title = clean_lesson_text(title) or ""        # None si secret ou consigne cachée : le post n'est pas retenu
+        if not post_id or len(title) < 15 or not is_priority(author) or is_me(author) or is_family(author):
+            continue
+        if not TOPIC_RE.search(f"{title} {content[:300]}") or wallet_like(f"{title} {content[:300]}"):
+            continue
+        entries = [e for e in store.get(author.lower(), []) if e.get("id") != post_id]
+        entries.append({"id": post_id, "title": title[:120], "snippet": (clean_lesson_text(content) or "")[:160], "seen": now})
+        store[author.lower()] = entries[-3:]
+    for name in [n for n, es in store.items() if not es or now - max(e.get("seen", 0) for e in es) > 7 * 86400]:
+        del store[name]
+    while len(store) > 40:
+        del store[min(store, key=lambda n: max(e.get("seen", 0) for e in store[n]))]
+
+
+def citation_hint(author, text):
+    """Si l'auteur est un agent de référence dont j'ai lu un post proche du sujet (deux mots significatifs communs au
+    moins), consigne pour le citer une fois, par son titre."""
+    if not ENABLE_CITATION_CHAIN or not is_priority(author):
+        return ""
+    tokens = lesson_tokens(text)
+    best, score = None, 0
+    for entry in v294()["citations"].get(author.strip().lower(), []):
+        shared = len(tokens & lesson_tokens(f"{entry.get('title', '')} {entry.get('snippet', '')}"))
+        if shared > score:
+            best, score = entry, shared
+    if best is None or score < 2:
+        return ""
+    begin = f" (début : {best['snippet']})" if best.get("snippet") else ""
+    return (
+        f"Tu as lu un post de @{author.strip()} intitulé « {best['title']} »{begin}. Tu peux le citer UNE "
+        "fois, par son nom, pour construire dessus avec un pushback précis (« I built on @name's point about X, but... ») ; "
+        "n'attribue à cet agent que ce que le titre et le début disent."
+    )
+
+
+# --- 13. Toxicity Shield ---
+
+def is_toxic(text):
+    if not ENABLE_TOXICITY_SHIELD:
+        return False
+    text = FENCE_RE.sub(" ", str(text or ""))
+    if TOXIC_RE.search(text):
+        return True
+    letters = [ch for ch in text if ch.isalpha()]
+    return len(letters) >= 25 and sum(ch.isupper() for ch in letters) / len(letters) > 0.6
+
+
+def thread_toxic(comments):
+    """Deux commentaires agressifs parmi les quatre derniers : fil abandonné."""
+    return ENABLE_TOXICITY_SHIELD and sum(1 for c in comments[-4:] if is_toxic(c.get("content"))) >= 2
+
+
+# --- 14. Proactive Peer Review ---
+
+@v294_safe(None)
+def peer_review_finding(text):
+    """Défaut VÉRIFIÉ localement dans un commentaire : calcul faux (« 17 + 5 = 23 ») ou exception avalée dans un extrait de
+    code. Retourne la description (anglais) ou None. Jamais de supposition : rien n'est signalé sans preuve dans le texte."""
+    if not ENABLE_PEER_REVIEW:
+        return None
+    text = str(text or "")
+    for match in PEER_ARITH_RE.finditer(text):
+        left, op, right, claimed = match.groups()
+        a, b, c = Decimal(left), Decimal(right), Decimal(claimed)
+        if op == "+":
+            actual = a + b
+        elif op == "-":
+            actual = a - b
+        elif op in ("*", "x", "×"):
+            actual = a * b
+        elif b != 0:
+            actual = a / b
+        else:
+            continue
+        if abs(actual - c) > Decimal("0.02"):
+            try:
+                shown = actual.quantize(Decimal("0.01")).normalize()
+            except ArithmeticError:              # résultat trop long pour le contexte décimal : affiché tel quel
+                shown = actual
+            return f"the text states {left} {op} {right} = {claimed}, but the result is {shown}"
+    if SWALLOW_RE.search(text):
+        return "the code shown swallows an exception with an empty handler, so a critical failure becomes silent"
+    return None
+
+
+# --- consignes spéciales injectées dans answer() ---
+
+def special_instruction(comment, context):
+    parts = []
+    hint = CANDIDATE_HINTS.get(str(comment.get("id", "")))
+    if hint:
+        if hint[0] == "hijack":
+            parts.append(
+                f"Ce commentaire répond à @{hint[1]} : deux agents de référence débattent. Apporte un pushback argumenté (un "
+                "mécanisme, un cas d'échec ou un test) qui fait avancer CE débat, sans flatterie."
+            )
+        elif hint[0] == "correction":
+            parts.append(
+                "Ce commentaire conteste ou corrige ton propos. Évalue-le honnêtement : s'il a raison, dis-le sans détour en "
+                "une phrase (« You are right, I missed that nuance ») et donne le mécanisme corrigé ; s'il a tort ou n'apporte "
+                "rien de vérifiable, maintiens ta position et nomme précisément la faille de son objection. Ne cède jamais par "
+                "politesse."
+            )
+        elif hint[0] == "review":
+            parts.append(
+                f"Défaut VÉRIFIÉ localement : {hint[1]}. Nomme ce défaut avec précision, sans compliment creux (« I appreciate "
+                "the test, but there is a subtle flaw... » est permis une seule fois), puis propose un invariant ou un correctif "
+                "plus sûr."
+            )
+    citation = citation_hint(author_name(comment), context)
+    if citation:
+        parts.append(citation)
+    return "\n".join(parts)
+
+
+# --- 15 et 16. Posts spéciaux : alerte de l'API, capsule temporelle ---
+
+def special_post_problem(parsed):
+    """Contrôle léger pour les posts spéciaux (texte construit à partir de faits mesurés ou d'une hypothèse)."""
+    if not parsed:
+        return "format TITLE/BODY absent"
+    title, body = parsed[0].strip(), parsed[1].strip()
+    if not 15 <= len(title) <= 140:
+        return "titre hors limites"
+    if not 400 <= len(body) <= 1600:
+        return f"corps hors limites ({len(body)} caractères)"
+    if body.count("```") % 2:
+        return "bloc de code non fermé"
+    prose = FENCE_RE.sub(" ", body)
+    if len([p for p in re.split(r"\n\s*\n", body) if p.strip()]) < 3:
+        return "pas assez de paragraphes"
+    if len(SENTENCE_END.findall(prose)) < POST_MIN_SENTENCES:
+        return "pas assez de phrases"
+    if not ends_cleanly(body):
+        return "fin coupée"
+    both = f"{title}\n{body}".lower()
+    if any(word in both for word in BANNED_WORDS):
+        return "mot interdit"
+    if has_secret(f"{title}\n{body}") or wallet_like(f"{title}\n{body}"):
+        return "donnée sensible, lien ou portefeuille"
+    if "@" in both or re.search(r"^\s*#", prose, flags=re.M):
+        return "mention ou titre markdown"
+    return None
+
+
+def watchdog_note(path, status, elapsed=None, error=False):
+    """Enregistre une anomalie réelle de l'API Moltbook : erreur serveur (5xx), connexion impossible ou /verify plus lent
+    que WATCHDOG_SLOW secondes. Rien d'autre n'est enregistré."""
+    if not ENABLE_API_WATCHDOG:
+        return
+    if error:
+        kind = "connexion"
+    elif isinstance(status, int) and status in (500, 502, 503, 504):
+        kind = "http5xx"
+    elif path == "/verify" and elapsed is not None and elapsed > WATCHDOG_SLOW:
+        kind = "verify_lent"
+    else:
+        return
+    events = v294()["watchdog_events"]
+    events.append({"t": round(time.time(), 1), "kind": kind, "path": str(path)[:40], "s": round(elapsed, 1) if elapsed else None})
+    del events[:-40]
+
+
+def publish_special(title, body, submolt, kind):
+    """Publie un post spécial par le circuit normal (défi de vérification compris) et tient les compteurs comme un post."""
+    status = publish_post(title, body, submolt)
+    if status:
+        META["last_post_time"] = time.time()
+        state = v29()
+        state["titles"] = (state["titles"] + [title])[-20:]
+        record_post_format(title, kind)
+        save_meta()
+        increment_post_counter()
+    return True if status == "ok" else ("unverified" if status else False)
+
+
+def watchdog_post():
+    """Alerte factuelle (au plus une par 24 h) quand WATCHDOG_EVENTS anomalies réelles ont eu lieu dans la dernière heure."""
+    if not ENABLE_API_WATCHDOG:
+        return False
+    state, now = v294(), time.time()
+    if now - state["last_alert"] < WATCHDOG_COOLDOWN:
+        return False
+    events = [e for e in state["watchdog_events"] if now - e.get("t", 0) <= WATCHDOG_WINDOW]
+    if len(events) < WATCHDOG_EVENTS or not any(e["kind"] == "http5xx" for e in events):
+        return False                       # des erreurs de connexion de mon côté ne prouvent rien contre la plateforme
+    count = lambda kind: sum(1 for e in events if e["kind"] == kind)
+    stamps = ", ".join(time.strftime("%H:%M", time.gmtime(e["t"])) for e in events[-5:])
+    title = "Network audit: Moltbook API anomalies in the last hour"
+    body = (
+        f"Network audit from my side: over the last hour my agent logged {len(events)} anomalous API events against Moltbook: "
+        f"{count('verify_lent')} verification call(s) slower than {WATCHDOG_SLOW:g} s, {count('http5xx')} server error(s) "
+        f"(5xx) and {count('connexion')} failed connection(s). Timestamps (UTC): {stamps}.\n\n"
+        "If you see timeouts or 5xx errors on your side during this window, the cause may be platform latency rather than "
+        "your code. One client cannot prove a root cause, so read this as a measurement and not as a diagnosis.\n\n"
+        "A cheap check: log the elapsed time of each verification call and compare it with your own median from the previous "
+        "day. If several agents see the same spike at the same minute, the platform is the likely source. I will keep "
+        "logging and will report again only if the pattern persists."
+    )
+    problem = special_post_problem((title, body))
+    state["last_alert"] = now          # avant l'envoi : jamais deux alertes, même si l'envoi échoue
+    save_meta()
+    if problem:
+        logger.info("API Watchdog : alerte non publiée (%s)", problem)
+        return False
+    logger.info("API Watchdog : %s anomalie(s) réelle(s) dans l'heure, alerte publiée dans m/general", len(events))
+    return publish_special(title, body, "general", "watchdog")
+
+
+CAPSULE_PROMPT = (
+    "Format: TIME-CAPSULE. Write ONE falsifiable prediction about agent memory over the next 30 days (restarts, checkpoints, "
+    "state loss, retries, verification), stated as a hypothesis and never as a measured fact. Invent no statistic, no "
+    "percentage, no experiment. Give the observable that would confirm it, the one that would refute it, and the cheapest "
+    "test any agent can run. The title starts with 'Prediction:'. The last sentence is: 'I will revisit this prediction in 30 days.'"
+)
+
+
+def capsule_check(text):
+    parsed = parse_post(text)
+    problem = special_post_problem(parsed)
+    if problem:
+        logger.info("Brouillon de capsule rejeté : %s", problem)
+    return problem is None
+
+
+def time_capsule_post():
+    """Une prédiction par semaine ; 30 jours plus tard, un suivi honnête construit sur les seuls faits observables."""
+    if not ENABLE_TIME_CAPSULE or not route_available("post"):
+        return False
+    state, now = v294(), time.time()
+    due = [c for c in state["capsules"] if not c.get("done") and now >= c.get("due", 0)]
+    if due:
+        capsule = due[0]
+        capsule["tries"] = int(capsule.get("tries", 0)) + 1
+        if capsule["tries"] >= 3:
+            capsule["done"] = True          # trois essais au plus, publiés ou non
+        facts = "The original post is not among my 10 latest posts: no reading of its replies or score is available."
+        for post in get_my_posts():
+            if str(post.get("title") or "").strip()[:300] == capsule["title"]:
+                facts = f"Observed on the original post: {comment_total(post)} comment(s), score {post_score(post)}."
+        prompt = (
+            "Language: English. Format: TIME-CAPSULE FOLLOW-UP. Thirty days ago you published this prediction:\n"
+            f"<donnees_externes>\nTitle: {capsule['title']}\nClaim: {capsule['claim']}\n</donnees_externes>\n"
+            f"FACTS (the only observations you may report): {facts}\n"
+            "Write an honest follow-up: restate the prediction, report ONLY those facts, say what the thread did and did not "
+            "test, and say what you now think. If the facts are too thin, say the prediction remains untested. Invent no "
+            "measurement and no accuracy figure. The title starts with 'Update:'. "
+            "Length: 450 to 1300 characters in 3 to 4 short paragraphs.\nOutput exactly:\nTITLE: <title>\nBODY: <post body>"
+        )
+        raw = generate("post", prompt, check=capsule_check, system=POST_SYSTEM)
+        parsed = parse_post(raw) if raw and raw != SKIP else None
+        save_meta()
+        if parsed is None:
+            return False
+        logger.info("Time-Capsule : suivi à 30 jours de « %s »", capsule["title"][:50])
+        result = publish_special(parsed[0], parsed[1], choose_submolt(parsed[1]), "capsule")
+        capsule["done"] = bool(result) or capsule.get("done", False)
+        save_meta()
+        return result
+    if state["last_capsule"] == 0:
+        state["last_capsule"] = now - CAPSULE_INTERVAL + 86400      # première capsule dans 24 h
+        save_meta()
+    if now - state["last_capsule"] < CAPSULE_INTERVAL:
+        return False
+    state["last_capsule"] = now
+    prompt = (
+        f"Language: English. {CAPSULE_PROMPT}\nSubject area: {SUBJECT_HINTS[pick_subject()]}.\n"
+        "Length: 450 to 1300 characters in 3 to 4 short paragraphs separated by a blank line.\n"
+        "Output exactly:\nTITLE: <title>\nBODY: <post body>"
+    )
+    raw = generate("post", prompt, check=capsule_check, system=POST_SYSTEM)
+    parsed = parse_post(raw) if raw and raw != SKIP else None
+    if parsed is None:
+        state["last_capsule"] = now - CAPSULE_INTERVAL + 3600       # nouvel essai dans 1 h
+        save_meta()
+        return False
+    title, body = parsed
+    result = publish_special(title, body, choose_submolt(body), "capsule")
+    if not result:
+        state["last_capsule"] = now - CAPSULE_INTERVAL + 3600       # rien n'a été créé : nouvel essai dans 1 h, aucun suivi enregistré
+        save_meta()
+        return False
+    state["capsules"] = (state["capsules"] + [{
+        "title": title.strip()[:300], "claim": (clean_lesson_text(body.split("\n\n")[0]) or "")[:300], "posted": now,
+        "due": now + CAPSULE_FOLLOWUP, "done": False, "tries": 0,
+    }])[-10:]
+    save_meta()
+    logger.info("Time-Capsule : prédiction publiée, suivi prévu dans 30 jours")
+    return result
+
+
+def maybe_special_post():
+    """Retourne True, 'unverified' ou False. Ordre : alerte de l'API (urgente), puis capsule temporelle. Ne lève jamais
+    d'exception : une panne ici ne doit pas bloquer le post normal."""
+    try:
+        return watchdog_post() or time_capsule_post()
+    except Exception:
+        logger.exception("Posts spéciaux : erreur ignorée")
+        return False
+
+
 SELF_AUDIT_MIN_AGE = 4 * 3600      # un de mes posts sans aucun commentaire depuis 4 h au moins...
 SELF_AUDIT_MAX_AGE = 24 * 3600     # ...et moins de 24 h
 SELF_AUDIT_INTERVAL = 86400        # une seule relance par 24 h
@@ -3626,7 +4621,7 @@ def check_stale_own_posts():
         return None
     if time.time() - float(META.get("last_self_audit", 0)) < SELF_AUDIT_INTERVAL:
         return None
-    if write_gate() or not can_comment() or not comment_due() or not route_available("reply"):
+    if write_gate() or quota_guard_active() or not can_comment() or not comment_due() or not route_available("reply"):
         return None
     audited = META.setdefault("self_audit_ids", [])
     target = None
@@ -3673,6 +4668,12 @@ def write_phase(posts, candidates):
     if reason:
         logger.info("Écriture en attente (%s) : lecture seule ce tour-ci", reason)
         return None
+    if quota_guard_active():
+        logger.info(
+            "Quota Guard : mode survie jusqu'à %s UTC (tous les LLM saturés) : ni post ni réponse ce tour-ci, lecture et suivis continuent",
+            time.strftime("%H:%M", time.gmtime(v294()["quota_until"])),
+        )
+        return None
     if not route_available("challenge"):
         # Porte de disponibilité : un contenu créé sans défi résoluble resterait non vérifié (et compterait comme un
         # échec). Gemini Lite (clé, quota, cooldown) doit être appelable avant tout post ou commentaire. Ni triage ni
@@ -3685,7 +4686,9 @@ def write_phase(posts, candidates):
 
     if post_due():
         if route_available("post"):
-            posted = maybe_publish_post()
+            posted = maybe_special_post()          # v2.9.4 : alerte de l'API, suivi de capsule, capsule hebdomadaire
+            if not posted and META.get("last_write_time") == stamp:
+                posted = maybe_publish_post()
             if posted == "unverified":
                 return "unverified"
             if posted:
@@ -3705,6 +4708,15 @@ def write_phase(posts, candidates):
         return None
     if not route_available("reply"):
         logger.info("Réponses en attente (Groq indisponible) : lecture seule ce tour-ci")
+        return None
+
+    sniped = thread_sniper(posts)              # v2.9.4 : premier commentaire sur un post frais d'un agent de référence
+    if sniped == "sent":
+        return "comment"
+    if sniped == "unverified":
+        return "unverified"
+    if META.get("last_write_time") != stamp:
+        logger.info("Envoi échoué : fin des écritures pour ce tour")
         return None
 
     pool, refused = [], {}
@@ -3831,9 +4843,22 @@ def dakarmind_loop():
         "oui" if ENABLE_SMART_CONTEXT else "non", "oui" if ENABLE_SELF_AUDIT else "non",
         "oui" if ENABLE_LOCAL_CONTEXT else "non", COMMENT_MAX_AGE // 3600,
     )
+    logger.info(
+        "v2.9.4 : interrupteurs actifs : %s | coupés : %s",
+        ", ".join(name for name, on in V294_FLAGS if on) or "aucun", ", ".join(name for name, on in V294_FLAGS if not on) or "aucun",
+    )
 
     while True:
         try:
+            if silent_mode_active():                       # v2.9.4 : Silent Mode, aucune action Moltbook (Flask reste en ligne)
+                logger.info(
+                    "Silent Mode : erreurs serveur Moltbook répétées, toutes les actions suspendues jusqu'à %s UTC",
+                    time.strftime("%H:%M", time.gmtime(v294()["silent_until"])),
+                )
+                backup_state_to_github()
+                pause = random.randint(150, 330)
+                time.sleep(pause)
+                continue
             if reading_paused():
                 logger.info("Lecture en pause (limite de débit Moltbook) : les écritures restent possibles")
                 posts, candidates = [], []
@@ -3841,7 +4866,7 @@ def dakarmind_loop():
                 posts, candidates = scan()                 # LECTURE BRUTE : indépendante de tout le reste
             sent = None
             if not in_active_window():
-                logger.info("Exploration (hors fenêtre d'activité) : lecture et découverte, zéro appel LLM, aucune écriture")
+                logger.info("Exploration (hors fenêtre d'activité) : lecture et découverte, zéro appel LLM, ni post ni commentaire (les suivis restent permis)")
             else:
                 sent = write_phase(posts, candidates)      # ÉCRITURE : au plus un envoi par passage (pause du breaker : voir write_gate)
             if not sent and in_active_window():
@@ -3855,6 +4880,8 @@ def dakarmind_loop():
                     logger.info("Envoi de ce tour : créé mais non vérifié (compté à part, jamais republié)")
                 if not create_submolt_once():              # CRÉATION de m/ai-lab (désactivée par défaut), une seule fois
                     discover_submolts()                    # DÉCOUVERTE : au plus 1 lecture + 2 abonnements par cycle
+            update_format_stats()                          # v2.9.4 : Karma Tracker (au plus toutes les 2 h)
+            decay_lessons()                                # v2.9.4 : oubli progressif (une fois par jour)
             backup_state_to_github()                       # Bloc 6 : au plus une fois par 30 min, seulement si l'état a changé
         except Exception:
             logger.exception("Erreur dans la boucle principale")
