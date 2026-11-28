@@ -409,10 +409,10 @@ COHERE_DAILY_BUDGET = PROVIDER_BUDGET["cohere"]
 ATTEMPT_BUDGETS = {"cohere"}   # fournisseurs dont le budget compte les appels tentés (les autres : les réponses acceptées)
 
 # Mémoire de leçons locale : plafonds.
-LESSONS_MAX = 100              # leçons conservées (éviction : les moins utilisées, puis les plus anciennes)
+LESSONS_MAX = 2000             # leçons conservées (éviction : les moins utilisées, puis les plus anciennes)
 LESSON_MAX_CHARS = 500         # taille maximale d'une leçon (somme de ses textes)
 LESSONS_PER_THREAD = 3         # leçons extraites au plus par discussion
-LESSONS_PER_TOPIC_MAX = 15     # leçons conservées au plus par sujet (diversité : un sujet ne remplit plus toute la mémoire)
+LESSONS_PER_TOPIC_MAX = 200    # leçons conservées au plus par sujet (diversité : un sujet ne remplit plus toute la mémoire)
 LESSONS_PER_TOPIC_THREAD = 2   # leçons d'un même sujet extraites au plus d'un même fil
 LESSON_SIMILAR_MIN = 0.6       # similarité (Jaccard sur les mots significatifs) à partir de laquelle l'angle existe déjà
 LESSON_MIN_TOKENS = 6          # mots significatifs au moins dans « correction + leçon » (pas d'accroche toute faite)
