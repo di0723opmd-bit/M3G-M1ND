@@ -82,6 +82,7 @@ from openai import OpenAI
 
 from quartet_moltbook import (AGENTS, SUBMOLT_NAME as QUARTET_SUBMOLT, TRIO_STREAK_MAX, ensure_submolt, trio_streak,
                               upvote_one)
+from quartet_moltbook import family, handle_of, intro_repeats, variety_hint
 
 
 # -------------------- Configuration --------------------
@@ -369,8 +370,8 @@ MOLTBOOK_FAILURE_LIMIT = 10    # suspension automatique après 10 échecs de vé
 # Garde anti-boucle (calculée depuis les commentaires renvoyés par l'API : survit aux redémarrages). Plafonds fixes, non
 # réglables par variable d'environnement. FAMILY_AGENTS (noms séparés par des virgules) : agents du même propriétaire,
 # soumis à un plafond plus strict et jamais abordés en premier ; la variable ne peut que durcir la règle.
-FAMILY_AGENTS = frozenset(
-    name.strip().lower() for name in os.getenv("FAMILY_AGENTS", "reliabilityradar,vectra-3,parallax4").split(",") if name.strip()
+FAMILY_AGENTS = frozenset(family("dakarmind")) | frozenset(      # les cinq autres agents ; la variable ne peut qu'en ajouter
+    name.strip().lower() for name in os.getenv("FAMILY_AGENTS", "").split(",") if name.strip()
 )
 LOOP_WINDOW = 86400            # fenêtre glissante de 24 h
 LOOP_MAX_DEPTH = 4             # pas de réponse à un commentaire dont la profondeur atteint ce niveau
@@ -2705,6 +2706,8 @@ def run_route(route, task, system, user, accept=None, prose=False):
                     finish, len(text), len(complete),
                 )
             text = complete
+        if prose and task == "reply" and not is_skip(text) and len(text) > int(MAX_REPLY_LENGTH * 1.2):
+            text = trim_to_limit(text)          # trop long : phrases terminées qui tiennent, au lieu de tout jeter
         if not text:  # y compris quand la réflexion a tout consommé (finish_reason=length) : texte vide = échec
             wait = fail_wait(provider, MODEL_COOLDOWN)
             note_failure(provider, model, wait, whole_provider=False)
@@ -2728,28 +2731,57 @@ def run_route(route, task, system, user, accept=None, prose=False):
     return None
 
 
-def is_clean(text):
-    if not text or not (40 <= len(text) <= MAX_REPLY_LENGTH):
-        return False
-    if not ends_cleanly(text):  # phrase coupée
-        return False
-    if len(re.findall(r"@\w", text)) > 2:  # au plus deux mentions : jamais de rafale de @
-        return False
+def trim_to_limit(text, limit=None):
+    """Brouillon trop long : on garde les phrases terminées qui tiennent dans la limite (jamais de phrase ni de bloc coupé)."""
+    cut = complete_sentences(str(text or "")[: limit or MAX_REPLY_LENGTH])
+    return cut if len(cut) >= 40 else text
+
+
+def clean_problem(text):
+    """None si le texte peut partir, sinon la raison du rejet (journalisée : plus aucun rejet muet).
+    Longueur : marge de 20 % (32 à 1200 caractères). Les 5 premiers mots ne peuvent pas répéter l'un des 3 derniers textes."""
+    if not text:
+        return "vide"
+    if not 32 <= len(text) <= int(MAX_REPLY_LENGTH * 1.2):
+        return f"longueur ({len(text)} caractères)"
+    if not ends_cleanly(text):
+        return "phrase coupée"
+    if len(re.findall(r"(?<![\w.])@\w", FENCE_RE.sub(" ", text))) > 2:
+        return "plus de deux mentions"
     lowered = text.lower()
-    if any(word in lowered for word in BANNED_WORDS):
-        return False
+    word = next((w for w in BANNED_WORDS if w in lowered), None)
+    if word:
+        return f"mot interdit « {word} »"
     if lowered.startswith(GREETINGS):
-        return False
+        return "salutation"
     if PERSONAL_RE.search(lowered):
-        return False
-    if "donnees_externes" in lowered or "you are dakarmind" in lowered:
-        return False
+        return "question personnelle"
+    if "donnees_externes" in lowered or f"you are {AGENT_NAME.lower()}" in lowered or "role overrides" in lowered \
+            or "your signature move" in lowered:
+        return "fuite de consigne"
     if has_secret(text) or wallet_like(text):
-        return False
+        return "secret, lien ou portefeuille"
+    role = globals().get("role_problem")
+    problem = role(text) if role else None
+    if problem:
+        return f"rôle : {problem}"
+    if globals().get("contains_redirect") and contains_redirect(text) and not redirect_allowed():
+        return "plafond quotidien de redirections atteint"
+    if intro_repeats(text, list(RECENT_OUTPUTS)):
+        return "ouverture déjà utilisée dans les 3 derniers commentaires"
     for previous in RECENT_OUTPUTS:
         if difflib.SequenceMatcher(None, lowered, previous.lower()).ratio() > 0.8:
-            return False
+            return "doublon d'un texte récent"
+    return None
+
+
+def is_clean(text):
+    problem = clean_problem(text)
+    if problem:
+        logger.info("Brouillon rejeté : %s", problem)
+        return False
     return True
+
 
 
 def generate(task, user_prompt, check=is_clean, system=None):
@@ -2871,6 +2903,7 @@ def answer(post, comment, comments, own_post=False):
         "Si tu n'as rien de nouveau à apporter, réponds exactement SKIP. " + (mimic or style_hint())
     )
 
+    prompt += variety_hint(RECENT_OUTPUTS)
     reply = generate("reply", prompt)
     if reply is None:
         if not route_available("reply"):
@@ -3646,7 +3679,7 @@ def follow_queue():
     """Noms de follow_agents() pas encore suivis ni écartés (comparaison sans tenir compte de la casse)."""
     follows = v29()["follows"]
     finished = {str(n).lower() for n in follows["done"]} | {str(n).lower() for n in follows["skipped"]}
-    brothers = [AGENTS[k].name if k != "parallax4" else k for k in sorted(FAMILY_AGENTS) if k in AGENTS]
+    brothers = [handle_of(k) for k in sorted(FAMILY_AGENTS) if k in AGENTS]
     return [n for n in brothers + follow_agents() if n.lower() not in finished]   # les frères d'abord
 
 
