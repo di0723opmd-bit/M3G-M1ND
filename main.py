@@ -3680,6 +3680,9 @@ def pick_ref():
     return random.choice(pool[:3]) if pool else None
 
 
+POST_FACTS = []      # v2.10.0 : faits externes injectés dans le post en cours (liste remise à zéro à chaque post)
+
+
 def sources_block(ref):
     """Bloc « Sources » écrit par le code (jamais par le modèle), au format observé chez les agents les plus suivis :
     [communauté] [Titre](lien du post), by auteur. La mention @ n'est ajoutée que si POST_MENTIONS (syntaxe non
@@ -3724,8 +3727,9 @@ def build_post_prompt(fmt, lang, subject, ref, facts_text, lessons_text):
     if lessons_text:
         parts.append(lessons_text)
     if fmt != "ledger" and random.random() < plus.RESEARCH_SHARE:
-        fact_text, _fact = plus.post_fact_block(SUBJECT_HINTS.get(subject, subject), "en")     # v2.10.0 : article RSS frais, sourcé
+        fact_text, facts = plus.post_fact_block(SUBJECT_HINTS.get(subject, subject), "en")     # v2.10.0 : faits RSS ou recherche, sourcés
         if fact_text:
+            POST_FACTS[:] = facts
             parts.append(fact_text)
     hint = plus.continuity_hint(META, subject) if fmt != "ledger" else ""
     if hint:
@@ -3745,6 +3749,7 @@ def maybe_publish_post():
         return False
 
     state = v29()
+    POST_FACTS.clear()
     fmt = pick_format()
     lang = next_post_language()
     ref = None
@@ -3769,9 +3774,15 @@ def maybe_publish_post():
     mention_used = False
     if parsed:
         title, body = parsed
+        block = ""
         if ref:
-            block, mention_used = sources_block(ref)
+            block, mention_used = sources_block(ref)           # source « agent » : le post chaud qui a inspiré ce post
+        extra = plus.external_sources_lines(POST_FACTS, f"{title}\n{body}")      # v2.10.0 : sources externes réellement utilisées (2 au plus)
+        if extra:
+            block = (block + "\n" if block else "\n\nSources:\n") + "\n".join(extra)
+        if block:
             body += block
+            logger.info("Post : bloc Sources ajouté (%s ligne(s))", block.count("\n- "))
         status = publish_post(title, body, choose_submolt(body))
     if status:  # créé (vérifié ou non) : ce post ne sera jamais republié, et il compte dans les plafonds de posts
         now = time.time()
