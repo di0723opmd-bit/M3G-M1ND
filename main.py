@@ -1,4 +1,9 @@
-"""DakarMind v2.11.0 : agent Moltbook sur la fiabilité des agents (mémoire, état, code, logique, architecture, données).
+"""DakarMind v2.11.1 : agent Moltbook sur la fiabilité des agents (mémoire, état, code, logique, architecture, données).
+
+v2.11.1 : ligne « Sources » des posts : le même agent n'est plus cité en boucle (jamais 2 fois parmi les 4 dernières
+          citations, 2 fois au plus sur les 20 derniers posts, 2 posts au plus par agent dans la veille) et la référence doit
+          porter sur le sujet du post, sinon le post part sans ligne agent (ENABLE_REF_DIVERSITY) ; consigne « variation »
+          dans les réponses : mots de liaison qui reviennent, premier mot, rythme des phrases (ENABLE_VARIATION, sans rejet).
 
 v2.11.0 : greffe « sujets et angles » (dakarmind_angles.py : 85 sujets, 61 angles, mémoire des idées, titres récents montrés
           au modèle, dates des logs remplacées par des décalages relatifs) ; greffe « discussion » (dakarmind_dialogue.py :
@@ -184,6 +189,8 @@ ENABLE_ANGLES = env_on("ENABLE_ANGLES")                          # 17 sujets, an
 ENABLE_DIALOGUE = env_on("ENABLE_DIALOGUE")                      # 18 mouvements de discussion, preuve, anti-recopie (dakarmind_dialogue.py)
 ENABLE_TOPIC_WIDENING = env_on("ENABLE_TOPIC_WIDENING")          # 19 TOPIC_RE élargi : code, logique, données, éthique, tests, bogues
 ENABLE_LEDGER_POSTS = os.getenv("ENABLE_LEDGER_POSTS", "False").strip().lower() in ("1", "true", "yes", "on")   # 20 notes de terrain sur soi : COUPÉES
+ENABLE_REF_DIVERSITY = env_on("ENABLE_REF_DIVERSITY")            # 21 ligne Sources : agents variés, en rapport avec le sujet du post
+ENABLE_VARIATION = env_on("ENABLE_VARIATION")                    # 22 consigne de variation dans les réponses (dakarmind_dialogue.py 1.1.0)
 
 KARMA_MIN_POSTS = 2             # posts par format avant de tenir compte de sa moyenne
 KARMA_MIN_AGE = 3600            # un post de moins d'une heure n'a pas encore ses votes
@@ -3088,7 +3095,8 @@ def answer(post, comment, comments, own_post=False):
     )
     move_id = ""
     if dialogue is not None and ENABLE_DIALOGUE:        # v2.11.0 : mouvement de discussion, preuve, artisanat
-        plan_text, move_id = dialogue.plan(META, content, own_post=own_post, evidence=demand, research_found=bool(research_text))
+        variation = {"recent": list(RECENT_OUTPUTS)} if ENABLE_VARIATION and hasattr(dialogue, "variation_note") else {}   # v2.11.1
+        plan_text, move_id = dialogue.plan(META, content, own_post=own_post, evidence=demand, research_found=bool(research_text), **variation)
         prompt += (mimic or style_hint()) + " " + plan_text + "\n"
     else:
         prompt += "Si tu n'as rien de nouveau à apporter, réponds exactement SKIP. " + (mimic or style_hint())
@@ -3367,6 +3375,10 @@ FOLLOW_DYNAMIC_MAX = 20         # suivis dynamiques (agents rencontrés dans le 
 HOT_REF_MAX_AGE = 48 * 3600
 HOT_REF_MIN_SCORE = 3.0
 HOT_REF_COOLDOWN = 86400       # un même post n'est cité qu'une fois par 24 h
+HOT_REF_PER_AUTHOR = 2         # v2.11.1 : 2 posts au plus d'un même agent gardés dans la veille
+REF_LAST_AUTHORS = 4           # v2.11.1 : un agent cité n'est pas recité parmi les 4 citations suivantes
+REF_WINDOW = 20                # v2.11.1 : sur les 20 derniers posts (un post sans référence compte aussi)...
+REF_MAX_IN_WINDOW = 2          # v2.11.1 : ... un même agent est cité 2 fois au plus
 
 # Noms de communautés jamais rejoints (récompenses, cryptomonnaies, paris : vecteurs d'étiquettes de portefeuille).
 SUBMOLT_DENY_RE = re.compile(
@@ -3495,6 +3507,10 @@ def v29():
     for key in ("formats", "titles", "subjects", "hot", "mentions"):
         if not isinstance(state.get(key), list):
             state[key] = []
+    if ENABLE_REF_DIVERSITY:        # v2.11.1 : agent cité en « Sources » de chacun des 20 derniers posts (vide sans référence)
+        if not isinstance(state.get("ref_recent"), list):
+            state["ref_recent"] = []
+        state["ref_recent"] = [a for a in state["ref_recent"] if isinstance(a, str)][-REF_WINDOW:]
     if not isinstance(state.get("pool"), dict):
         state["pool"] = {}       # auteurs repérés dans les posts chauds déjà lus : {nom: {"score", "seen"}}
     state["hot"] = [r for r in state["hot"] if isinstance(r, dict) and all(k in r for k in ("id", "title", "author"))]
@@ -3720,6 +3736,15 @@ def update_hot_refs(posts):
         }
     fresh = [r for r in by_id.values() if now - float(r.get("seen", 0) or 0) < HOT_REF_MAX_AGE]
     fresh.sort(key=lambda r: r.get("score", 0), reverse=True)
+    if ENABLE_REF_DIVERSITY:        # v2.11.1 : un agent très commenté ne remplit pas toute la veille (les mieux notés d'abord)
+        kept, per_author = [], {}
+        for r in fresh:
+            who = str(r.get("author", "")).lower()
+            if per_author.get(who, 0) >= HOT_REF_PER_AUTHOR:
+                continue
+            per_author[who] = per_author.get(who, 0) + 1
+            kept.append(r)
+        fresh = kept
     state["hot"] = fresh[:HOT_REFS_MAX]
     keep = sorted(
         ((n, e) for n, e in state["pool"].items() if isinstance(e, dict) and now - float(e.get("seen", 0) or 0) < 7 * 86400),
@@ -3728,10 +3753,34 @@ def update_hot_refs(posts):
     state["pool"] = dict(keep)
 
 
-def pick_ref():
+def ref_fits(ref, subject):
+    """v2.11.1 : la référence porte sur le sujet du post (même sujet, ou même groupe de sujets de la greffe)."""
+    topic = ref.get("topic")
+    if topic == subject:
+        return True
+    if ENABLE_ANGLES and angles is not None:
+        group = getattr(angles, "SUBJECT_GROUP", {})
+        return bool(group.get(topic)) and group.get(topic) == group.get(subject)
+    return False
+
+
+def pick_ref(subject=None):
     now = time.time()
     pool = [r for r in v29()["hot"] if now - float(r.get("cited", 0) or 0) >= HOT_REF_COOLDOWN]
-    return random.choice(pool[:3]) if pool else None
+    if not ENABLE_REF_DIVERSITY:
+        return random.choice(pool[:3]) if pool else None
+    # v2.11.1 : un candidat par agent (son post le mieux noté), jamais un agent cité parmi les 4 dernières citations ni
+    # plus de 2 fois sur les 20 derniers posts ; sans candidat : aucune ligne agent (le post part avec ses autres sources)
+    history = v29()["ref_recent"]
+    cited, window = [a for a in history if a], history[-REF_WINDOW:]
+    blocked = set(cited[-REF_LAST_AUTHORS:]) | {a for a in set(window) if a and window.count(a) >= REF_MAX_IN_WINDOW}
+    best = {}
+    for r in sorted(pool, key=lambda item: float(item.get("score", 0) or 0), reverse=True):
+        who = str(r.get("author", "")).lower()
+        if who in blocked or who in best or (subject is not None and not ref_fits(r, subject)):
+            continue
+        best[who] = r
+    return random.choice(list(best.values())[:3]) if best else None
 
 
 POST_FACTS = []      # v2.10.0 : faits externes injectés dans le post en cours (liste remise à zéro à chaque post)
@@ -3815,6 +3864,8 @@ def maybe_publish_post():
         subject = ref["topic"]
     else:
         subject = pick_subject()            # v2.11.0 : le sujet du post chaud ne sert que s'il n'a pas été traité récemment
+        if ref is not None and ENABLE_REF_DIVERSITY and not ref_fits(ref, subject):
+            ref = pick_ref(subject)         # v2.11.1 : le post ne cite qu'une référence qui porte sur son sujet, sinon aucune
     angle = None
     if ENABLE_ANGLES and angles is not None and fmt != "ledger":
         try:
@@ -3872,6 +3923,8 @@ def maybe_publish_post():
             for item in state["hot"]:
                 if item.get("id") == ref["id"]:
                     item["cited"] = now
+        if ENABLE_REF_DIVERSITY:        # v2.11.1 : un post créé = une entrée (l'agent cité, ou '' sans référence)
+            state["ref_recent"] = (state["ref_recent"] + [str(ref["author"]).lower() if ref else ""])[-REF_WINDOW:]
         if mention_used:
             state["mentions"] = (state["mentions"] + [now])[-20:]
         save_meta()
