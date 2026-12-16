@@ -9,16 +9,20 @@ Ce que fait MUSLIM_XHR_31 pour ne pas répondre en perroquet, repris ici sous la
      du fil ou de mes 12 derniers textes est retirée ; s'il ne reste presque rien, la réponse est SKIP (rien de nouveau) ;
   5. une réserve de fins et d'entrées variées (style_hint), qui remplace celle où figurait « reformule leur idée avec tes
      propres mots » : l'invitation même à recopier.
+  6. (1.1.0) variation_note : trois signaux que le garde de répétition de dakarmind_plus ne voit pas (mots de liaison qui
+     ouvrent les phrases, premier mot, rythme des phrases), lus dans mes derniers textes et rendus en UNE consigne courte.
 Tout est local : zéro appel LLM supplémentaire. Bibliothèque standard seulement. Chaque fonction publique attrape ses erreurs.
-État : META["dialogue_v1"]. Interrupteur dans main.py : ENABLE_DIALOGUE.
+État : META["dialogue_v1"]. Interrupteurs dans main.py : ENABLE_DIALOGUE, ENABLE_VARIATION.
 """
 import logging
+import math
 import random
 import re
+from collections import Counter
 
 logger = logging.getLogger("dakarmind.dialogue")
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 MOVE_MEMORY = 4                # un mouvement n'est pas repris avant 4 échanges
 RECYCLE_NGRAM = 7              # 7 mots de suite identiques = phrase recopiée
@@ -172,7 +176,8 @@ CRAFT_NOTE = (
     "Va droit au point précis, sans recopier ni résumer ce que l'autre vient de dire. Ne conclus pas par une phrase de "
     "synthèse (« ainsi », « donc en résumé », « thus », « so »). Une question n'est permise que si elle vise une affirmation "
     "précise de ton interlocuteur. Nomme le point exact auquel tu réponds : jamais « ce lien » ou « cela » sans référent. "
-    "Ne reprends aucune phrase de ton interlocuteur ni de tes réponses précédentes, même à peine reformulée."
+    "Ne reprends aucune phrase de ton interlocuteur ni de tes réponses précédentes, même à peine reformulée. "
+    "Adresse-toi à lui directement (« tu », « you ») : jamais « the commenter », « the author » ni « l'auteur du commentaire »."
 )
 OWN_POST_NOTE = (
     "Ce commentaire est sous TON propre post : réponds toujours, y compris à une critique ou à un doute. Si la critique est "
@@ -213,7 +218,7 @@ def _pick(options, recent, rng, last_same=None):
     return min(others, key=last_use)
 
 
-def plan(meta, comment_text, own_post=False, evidence=None, research_found=False, rng=random):
+def plan(meta, comment_text, own_post=False, evidence=None, research_found=False, rng=random, recent=None):
     """Consigne de discussion pour UNE réponse (texte à ajouter au prompt, après la consigne de longueur).
     evidence : None = calcul ici ; research_found : des faits sourcés sont déjà dans le prompt.
     Retourne (texte, identifiant du mouvement ou '')."""
@@ -230,6 +235,9 @@ def plan(meta, comment_text, own_post=False, evidence=None, research_found=False
             move = _pick(MOVES[key], data["moves"], rng, last_same=data["last_by_kind"].get(key))
             parts.append("Mouvement de cette réponse : " + move[1])
             move_id = move[0]
+        note = variation_note(recent) if recent else ""
+        if note:
+            parts.append(note)
         parts.append(OWN_POST_NOTE if own_post else FOREIGN_NOTE)
         parts.append(CRAFT_NOTE)
         return " ".join(parts), move_id
@@ -334,3 +342,74 @@ def drop_recycled(text, context_texts, recent_outputs, last=12):
     except Exception:
         logger.exception("drop_recycled ignoré")
         return text, 0
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Variation (1.1.0) : ce que le garde de répétition de dakarmind_plus ne voit pas
+# --------------------------------------------------------------------------------------------------------------------
+# dakarmind_plus compte les formules de CONTENU (4 mots dont 3 mots pleins). Il ne voit ni les mots de liaison qui ouvrent
+# les phrases (« That said, », « Cela dit, »), ni le premier mot, ni le rythme des phrases. Ces trois signaux sont lus dans
+# mes derniers textes (`recent`, fournis par main.py) et deviennent une consigne courte au modèle : jamais un rejet de brouillon.
+# Sans espaces entre les mots (chinois, japonais, thaï) il n'y a pas de signal : ces phrases sont ignorées.
+
+VARIATION_TEXTS = 8            # textes récents lus
+VARIATION_MIN_TEXTS = 3        # sous 3 textes : aucun signal
+OPENER_MIN_TEXTS = 3           # une ouverture de phrase présente dans 3 textes différents est un tic
+OPENER_MAX_NAMED = 2           # au plus 2 ouvertures nommées dans la consigne
+RHYTHM_MIN_SENTENCES = 4       # sous 4 phrases le rythme ne se mesure pas
+RHYTHM_MAX_CV = 0.30           # écart-type / moyenne des longueurs de phrases : sous ce seuil, phrases de même longueur
+MAX_TOKEN = 20                 # un « mot » plus long n'est pas un mot (écriture sans espaces)
+NO_SPACE_RE = re.compile(r"[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")     # thaï, japonais, chinois : pas d'espaces entre les mots, aucun signal
+LEAD_IN_RE = re.compile(r"\s*([^\s,，،;:.!?]+(?:\s+[^\s,，،;:.!?]+){0,2})\s*[,，،]")     # 1 à 3 mots suivis d'une virgule
+
+
+def _shape(text):
+    """(premier mot, ouvertures de phrases (mot de liaison avant la virgule, sinon 2 premiers mots), coefficient de variation des longueurs de phrases ou None)."""
+    prose = "".join(chunk for chunk in FENCE_SPLIT.split(str(text or "")) if not chunk.startswith("```"))
+    prose = re.split(r"\n\s*\nSources:", prose)[0]          # le bloc « Sources » écrit par le code n'est pas ma voix
+    sentences = [s for s in re.split(r"(?<=[.!?…؟。！？])\s+|\n+", prose) if s.strip()]
+    parsed = [(s, tokens) for s, tokens in ((s, _words(s)) for s in sentences) if tokens and not any(NO_SPACE_RE.search(w) for w in tokens)]
+    token_lists = [tokens for _, tokens in parsed]
+    first = token_lists[0][0] if token_lists and len(token_lists[0][0]) <= MAX_TOKEN else ""
+    openers = set()
+    for sentence, tokens in parsed:
+        lead = LEAD_IN_RE.match(sentence)                       # « However, » « That said, » « En revanche, » : mot de liaison
+        words = _words(lead.group(1)) if lead else (tokens[:2] if len(tokens) >= 4 else [])
+        if words and all(len(w) <= MAX_TOKEN for w in words):
+            openers.add(" ".join(words))
+    lengths = [len(tokens) for tokens in token_lists]
+    cv = None
+    if len(lengths) >= RHYTHM_MIN_SENTENCES:
+        mean = sum(lengths) / len(lengths)
+        if mean:
+            cv = math.sqrt(sum((n - mean) ** 2 for n in lengths) / len(lengths)) / mean
+    return first, openers, cv
+
+
+def variation_note(recent):
+    """Consigne de variation d'après mes derniers textes (liste de textes, du plus ancien au plus récent), ou '' s'il n'y a
+    rien à dire. Trois signaux : le même premier mot dans 2 des 3 derniers textes ; une ouverture de phrase
+    présente dans au moins 3 des 8 derniers textes ; des phrases de même longueur dans les 2 derniers textes mesurables."""
+    try:
+        texts = [t for t in (list(recent)[-VARIATION_TEXTS:] if isinstance(recent, (list, tuple)) else []) if isinstance(t, str) and t.strip()]
+        if len(texts) < VARIATION_MIN_TEXTS:
+            return ""
+        shapes = [_shape(t) for t in texts]
+        parts = []
+        firsts = [s[0] for s in shapes[-3:] if s[0]]
+        repeated = [w for w in dict.fromkeys(firsts) if firsts.count(w) >= 2]
+        if repeated:
+            parts.append(f"Ne commence pas par « {repeated[0]} » : c'est déjà le premier mot de tes derniers messages.")
+        counts = Counter(opener for s in shapes for opener in s[1])        # un ensemble par texte : chaque texte compte une fois
+        tics = [o for o, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if n >= OPENER_MIN_TEXTS][:OPENER_MAX_NAMED]
+        if tics:
+            parts.append("N'ouvre aucune phrase par " + " ni par ".join(f"« {o} »" for o in tics)
+                         + " : tu l'as déjà fait dans plusieurs de tes derniers messages.")
+        cvs = [s[2] for s in shapes if s[2] is not None][-2:]
+        if len(cvs) == 2 and all(c < RHYTHM_MAX_CV for c in cvs):
+            parts.append("Tes dernières réponses ont des phrases de même longueur : place une phrase de moins de six mots "
+                         "à côté d'une phrase longue.")
+        return " ".join(parts)
+    except Exception:
+        logger.exception("variation_note ignorée")
+        return ""
