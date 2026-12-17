@@ -1,4 +1,8 @@
-"""DakarMind v2.11.1 : agent Moltbook sur la fiabilité des agents (mémoire, état, code, logique, architecture, données).
+"""DakarMind v2.11.3 : agent Moltbook sur la fiabilité des agents (mémoire, état, code, logique, architecture, données).
+
+v2.11.3 : un quota du jour atteint sur UN modèle Groq (429 « per day ») ne met plus le fournisseur entier en pause : le modèle
+          fort de la route reste appelable (ENABLE_GROQ_MODEL_COOLDOWN) ; le log d'un 429 nomme la limite dépassée au lieu
+          de couper le message à 100 caractères ; délai des posts réglable (POST_LLM_TIMEOUT, défaut inchangé : 30 s).
 
 v2.11.1 : ligne « Sources » des posts : le même agent n'est plus cité en boucle (jamais 2 fois parmi les 4 dernières
           citations, 2 fois au plus sur les 20 derniers posts, 2 posts au plus par agent dans la veille) et la référence doit
@@ -191,6 +195,7 @@ ENABLE_TOPIC_WIDENING = env_on("ENABLE_TOPIC_WIDENING")          # 19 TOPIC_RE �
 ENABLE_LEDGER_POSTS = os.getenv("ENABLE_LEDGER_POSTS", "False").strip().lower() in ("1", "true", "yes", "on")   # 20 notes de terrain sur soi : COUPÉES
 ENABLE_REF_DIVERSITY = env_on("ENABLE_REF_DIVERSITY")            # 21 ligne Sources : agents variés, en rapport avec le sujet du post
 ENABLE_VARIATION = env_on("ENABLE_VARIATION")                    # 22 consigne de variation dans les réponses (dakarmind_dialogue.py 1.1.0)
+ENABLE_GROQ_MODEL_COOLDOWN = env_on("ENABLE_GROQ_MODEL_COOLDOWN")  # 23 quota du jour Groq : pause du modèle fautif seulement
 
 KARMA_MIN_POSTS = 2             # posts par format avant de tenir compte de sa moyenne
 KARMA_MIN_AGE = 3600            # un post de moins d'une heure n'a pas encore ses votes
@@ -478,6 +483,8 @@ PROVIDER_TASK_MAX_TOKENS = {  # valeurs propres à un fournisseur ; sinon TASK_M
 }
 TASK_TEMPERATURE = {"triage": 0.0, "reply": 0.8, "post": 0.8, "challenge": 0.0}
 TASK_TIMEOUT = 30
+# v2.11.3 : délai par tâche. Défaut inchangé (30 s) ; sur Render, POST_LLM_TIMEOUT=60 laisse plus de temps au modèle des posts.
+TASK_TIMEOUTS = {"post": max(10, env_int("POST_LLM_TIMEOUT", TASK_TIMEOUT))}
 # Cooldowns isolés par fournisseur (429, réseau, 5xx) ou par modèle (réponse vide, brouillon rejeté).
 # Pause maximale après un échec ordinaire (429 sans Retry-After, erreur réseau ou 5xx, 404/400/422, réponse vide ou
 # rejetée), par fournisseur. Un Retry-After ou un quota du jour reste respecté tel quel ; une clé refusée (401/403) aussi.
@@ -2651,6 +2658,16 @@ def retry_after(exc):
     return float(match.group(1)) if match else None
 
 
+LIMIT_DETAIL_RE = re.compile(r"\bon ((?:requests|tokens)[^.]{0,40}?\([A-Za-z]{2,5}\)[^.]{0,80})", re.I)
+
+
+def limit_detail(text):
+    """v2.11.3 : Groq nomme la limite dépassée (« on requests per day (RPD): Limit 100, Used 100, Requested 1 »). Le log
+    coupait le message à 100 caractères, avant cette partie. Retourne '' si le message n'a pas ce format. Jamais de clé."""
+    match = LIMIT_DETAIL_RE.search(str(text or ""))
+    return re.sub(r"\s+", " ", match.group(1)).strip()[:140] if match else ""
+
+
 def handle_error(task, provider, model, exc, started=None):
     """Classe l'erreur et applique UN cooldown isolé. Aucune nouvelle tentative n'est faite ici. Retourne l'étiquette
     de l'erreur (utile au suivi de Cohere)."""
@@ -2686,6 +2703,11 @@ def handle_error(task, provider, model, exc, started=None):
         if provider == "gemini":
             whole_provider = False
             label += " (ce modèle seulement)"
+        # v2.11.3 : Groq liste ses limites PAR MODÈLE (appliquées à l'organisation). Un quota du jour atteint sur le modèle
+        # rapide ne doit pas écarter le modèle fort : jusqu'ici la pause du fournisseur entier l'empêchait d'être appelé.
+        if provider == "groq" and daily and ENABLE_GROQ_MODEL_COOLDOWN:
+            whole_provider = False
+            label += " (ce modèle seulement)"
     elif code in (401, 403):
         wait, label = AUTH_COOLDOWN, str(code)
     elif code in (400, 404, 422):
@@ -2708,7 +2730,7 @@ def handle_error(task, provider, model, exc, started=None):
         if code not in (401, 403):  # le détail du message seulement hors erreurs de clé (jamais la clé)
             logger.info("LLM cohere/%s [%s] : détail de l'erreur : %s", model, task, text[:120])
     else:
-        log_call(task, provider, model, False, f"erreur {label} : {text[:100]}", wait)
+        log_call(task, provider, model, False, f"erreur {label} : {limit_detail(text) or text[:100]}", wait)
     quota_guard_note(task, provider, label)     # v2.9.4 : observation seule
     return label
 
@@ -2774,6 +2796,7 @@ def run_route(route, task, system, user, accept=None, prose=False):
                 messages=messages,
                 max_tokens=PROVIDER_TASK_MAX_TOKENS.get((provider, task), TASK_MAX_TOKENS[task]),
                 temperature=TASK_TEMPERATURE[task],
+                timeout=TASK_TIMEOUTS.get(task, TASK_TIMEOUT),
             )
             choice = response.choices[0]
             text = choice.message.content or ""
