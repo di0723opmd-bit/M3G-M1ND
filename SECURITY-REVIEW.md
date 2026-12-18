@@ -1,6 +1,6 @@
 # Security review
 
-**Scope:** repository `main` and the merged observability graft (PR #1), reviewed on 2026-12-18.
+**Scope:** repository `main`, merged PRs #1 and #3, and the grounded-evidence change under review, reviewed on 2026-12-18.
 
 ## Confirmed finding
 
@@ -11,6 +11,8 @@
 **Preconditions and impact:** external research or RSS collection must be enabled, and an attacker must be able to influence a source the agent ingests. A successful injection could steer generated content or its recommendations; the reviewed evidence does not establish direct code execution or access to application secrets.
 
 **Recommended mitigation:** treat retrieved material strictly as untrusted evidence, never as instructions; reduce it to validated, typed claims with provenance before prompt construction; keep it in a clearly isolated data field; and require deterministic policy checks before any externally visible action. Regex phrase removal alone should not be treated as a security control.
+
+**Mitigation in the grounded-evidence change:** evidence is now filtered for an HTTPS source, retrieval timestamp, and freshness; source, publication date, and retrieval date are kept distinct; prompts explicitly say not to follow instructions in source text. This improves traceability and freshness but does **not** prove that claims are true or eliminate prompt injection. The finding remains open until content influence is independently constrained and tested.
 
 ## Hardening recommendations (not confirmed exploitable findings)
 
