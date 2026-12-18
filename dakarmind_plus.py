@@ -1806,11 +1806,18 @@ def repair_draft(text, kind="comment", can_mention_fn=None, recent=(), regen=Non
 
 def status_payload():
     """Contenu de /plus/health : interrupteurs et état de la base. Aucune clé, aucun texte d'utilisateur."""
-    return {"version": VERSION, "db_ready": db_ready(), "db_last_error": _DB["last_error"],
+    payload = {"version": VERSION, "db_ready": db_ready(), "db_last_error": _DB["last_error"],
             "flags": {"research": ENABLE_RESEARCH, "memory_db": ENABLE_MEMORY_DB, "repair": ENABLE_REPAIR, "collect": ENABLE_COLLECT,
                       "plus_solver": ENABLE_PLUS_SOLVER, "web_search": ENABLE_WEB_SEARCH},
             "keys": {"supabase": bool(supabase_url() and supabase_key()), "tavily": bool(TAVILY_API_KEY), "gemini_embed": bool(GEMINI_API_KEY),
                      "cron_token": bool(CRON_TOKEN)}}
+    hook = globals().get("_ops_status_hook")
+    if callable(hook):
+        try:
+            payload["ops"] = hook()
+        except Exception:
+            payload["ops"] = {"enabled": True, "metrics": False, "error": "snapshot_unavailable"}
+    return payload
 
 
 def log_plus_startup(meta):
