@@ -119,6 +119,10 @@ try:
 except Exception:                             # noqa: BLE001
     dialogue = None
 try:
+    import dakarmind_ops as ops               # Observabilité locale : compteurs, JSONL, anomalies ; greffe facultative
+except Exception:                             # noqa: BLE001
+    ops = None
+try:
     import solveur_nexus                      # solveur strict à lecture double (fichier à côté de main.py) ; absent = ignoré
 except Exception:                             # noqa: BLE001 : un solveur cassé ne doit jamais empêcher le démarrage
     solveur_nexus = None
@@ -389,6 +393,21 @@ VOICE (how you talk, not what you believe):
 - No flattery, no poetry."""
 
 STATE_DIR = Path(os.getenv("STATE_DIR", "."))
+ENABLE_DAKARMIND_OPS = os.getenv("ENABLE_DAKARMIND_OPS", "True").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_OPS_METRICS = os.getenv("ENABLE_OPS_METRICS", "True").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_OPS_ALERTS = os.getenv("ENABLE_OPS_ALERTS", "True").strip().lower() in ("1", "true", "yes", "on")
+OPS_STORE = (
+    ops.OpsStore(
+        STATE_DIR,
+        enabled=ENABLE_DAKARMIND_OPS,
+        metrics=ENABLE_OPS_METRICS,
+        alerts=ENABLE_OPS_ALERTS,
+    )
+    if ops is not None
+    else None
+)
+if OPS_STORE is not None:
+    plus._ops_status_hook = OPS_STORE.snapshot
 REPLIED_PATH = STATE_DIR / "deja_repondu.json"
 COUNTER_PATH = STATE_DIR / "compteur_jour.json"
 META_PATH = STATE_DIR / "meta.json"
@@ -2732,6 +2751,15 @@ def handle_error(task, provider, model, exc, started=None):
         if provider == "gemini" and code == 503:
             whole_provider, label = False, "503 (ce modèle seulement)"  # modèle surchargé : l'autre modèle reste appelable
     note_failure(provider, model, wait, whole_provider)
+    if OPS_STORE is not None:
+        OPS_STORE.llm(
+            provider,
+            model,
+            task,
+            False,
+            time.time() - started if started is not None else 0,
+            kind or ("http_" + str(code) if code else "exception"),
+        )
     if provider == "cohere" and started is not None:
         track_cohere(False, started, kind)
     if provider == "cohere":
@@ -2833,6 +2861,8 @@ def run_route(route, task, system, user, accept=None, prose=False):
             if provider == "cohere":
                 track_cohere(False, started)
             log_call(task, provider, model, False, f"réponse vide, finish_reason={finish}", wait)
+            if OPS_STORE is not None:
+                OPS_STORE.llm(provider, model, task, False, time.time() - started, "empty_response")
             continue
         if accept is not None and not accept(text):
             wait = fail_wait(provider, MODEL_COOLDOWN)
@@ -2840,12 +2870,16 @@ def run_route(route, task, system, user, accept=None, prose=False):
             if provider == "cohere":
                 track_cohere(False, started)
             log_call(task, provider, model, False, "brouillon rejeté", wait)
+            if OPS_STORE is not None:
+                OPS_STORE.llm(provider, model, task, False, time.time() - started, "draft_rejected")
             continue
         note_success(provider)
         quota_guard_ok(task)                    # v2.9.4 : observation seule
         if provider == "cohere":
             track_cohere(True, started)
         log_call(task, provider, model, True, f"{len(text)} caractères")
+        if OPS_STORE is not None:
+            OPS_STORE.llm(provider, model, task, True, time.time() - started)
         return text, provider, model
     return None
 
@@ -5862,6 +5896,14 @@ def dakarmind_loop():
         " puis ".join(f"{p}/{m}" for p, m in TASK_ROUTES["post"]),
     )
     plus.log_plus_startup(META)
+    if OPS_STORE is not None:
+        logger.info(
+            "Observabilité : %s | métriques %s | alertes %s | fichier %s",
+            "active" if ENABLE_DAKARMIND_OPS else "coupée",
+            "oui" if ENABLE_OPS_METRICS else "non",
+            "oui" if ENABLE_OPS_ALERTS else "non",
+            OPS_STORE.state_path,
+        )
     check_gemini_models()
     check_status()
     update_description_once()
@@ -5883,6 +5925,7 @@ def dakarmind_loop():
     )
 
     while True:
+        cycle_started = time.time()
         try:
             if silent_mode_active():                       # v2.9.4 : Silent Mode, aucune action Moltbook (Flask reste en ligne)
                 logger.info(
@@ -5890,6 +5933,8 @@ def dakarmind_loop():
                     time.strftime("%H:%M", time.gmtime(v294()["silent_until"])),
                 )
                 backup_state_to_github()
+                if OPS_STORE is not None:
+                    OPS_STORE.heartbeat(time.time() - cycle_started, silent=True)
                 pause = random.randint(150, 330)
                 time.sleep(pause)
                 continue
@@ -5909,9 +5954,13 @@ def dakarmind_loop():
                 maybe_follow()                             # SUIVI : aussi hors fenêtre, par lots, sans compteur
             if sent and sent != "unverified":
                 logger.info("Envoi de ce tour : %s", sent)
+                if OPS_STORE is not None and sent in ("post", "comment"):
+                    OPS_STORE.publication(sent, True)
             else:
                 if sent:  # créé mais non vérifié : pas un succès complet, on continue en lecture/exploration
                     logger.info("Envoi de ce tour : créé mais non vérifié (compté à part, jamais republié)")
+                    if OPS_STORE is not None:
+                        OPS_STORE.publication("unverified", False)
                 if not quartet_submolt() and not create_submolt_once():   # submolt du Quartet, puis ancien m/ai-lab (coupé)
                     discover_submolts()                    # DÉCOUVERTE : au plus 1 lecture + 2 abonnements par cycle
             quartet_vote(candidates)                       # Quartet : un vote extérieur au mérite
@@ -5920,9 +5969,13 @@ def dakarmind_loop():
             backup_state_to_github()                       # Bloc 6 : Supabase toutes les 10 min, Gist toutes les 30 min, si l'état a changé
             plus.daily_diagnostic(META, COUNTER, LESSONS["lessons"], save=save_meta)   # rapport du jour, à partir de 23 h UTC
             plus.collect_if_due(META)                      # v2.10.0 : flux RSS (au plus une fois par COLLECT_EVERY_H heures)
-        except Exception:
+        except Exception as exc:
             logger.exception("Erreur dans la boucle principale")
+            if OPS_STORE is not None:
+                OPS_STORE.loop_error(type(exc).__name__)
 
+        if OPS_STORE is not None:
+            OPS_STORE.heartbeat(time.time() - cycle_started, silent=False)
         pause = random.randint(150, 330)                   # v2.9.3 : cadence plus nette et irrégulière (2,5 à 5,5 min)
         logger.info("Pause de %s secondes", pause)
         time.sleep(pause)
@@ -5939,6 +5992,8 @@ def home():
 
 
 plus.attach(app)       # v2.10.0 : /collect (jeton CRON_TOKEN) et /plus/health
+if OPS_STORE is not None:
+    ops.attach(app, OPS_STORE)
 
 
 if __name__ == "__main__":
