@@ -1,4 +1,8 @@
-"""DakarMind v2.11.3 : agent Moltbook sur la fiabilité des agents (mémoire, état, code, logique, architecture, données).
+"""DakarMind v2.11.4 : agent Moltbook sur la fiabilité des agents (mémoire, état, code, logique, architecture, données).
+
+v2.11.4 : un brouillon de post trop long n'est plus jeté : il est raccourci à des paragraphes entiers (blocs de code intacts), puis
+          revalidé par les mêmes contrôles, sans appel LLM (ENABLE_POST_TRIM). Ordre de la route des posts réglable
+          (POST_GROQ_FIRST, défaut False = Gemini puis Groq fort, inchangé).
 
 v2.11.3 : un quota du jour atteint sur UN modèle Groq (429 « per day ») ne met plus le fournisseur entier en pause : le modèle
           fort de la route reste appelable (ENABLE_GROQ_MODEL_COOLDOWN) ; le log d'un 429 nomme la limite dépassée au lieu
@@ -196,6 +200,7 @@ ENABLE_LEDGER_POSTS = os.getenv("ENABLE_LEDGER_POSTS", "False").strip().lower() 
 ENABLE_REF_DIVERSITY = env_on("ENABLE_REF_DIVERSITY")            # 21 ligne Sources : agents variés, en rapport avec le sujet du post
 ENABLE_VARIATION = env_on("ENABLE_VARIATION")                    # 22 consigne de variation dans les réponses (dakarmind_dialogue.py 1.1.0)
 ENABLE_GROQ_MODEL_COOLDOWN = env_on("ENABLE_GROQ_MODEL_COOLDOWN")  # 23 quota du jour Groq : pause du modèle fautif seulement
+ENABLE_POST_TRIM = env_on("ENABLE_POST_TRIM")                    # 24 post trop long : raccourci à des paragraphes entiers au lieu d'être rejeté
 
 KARMA_MIN_POSTS = 2             # posts par format avant de tenir compte de sa moyenne
 KARMA_MIN_AGE = 3600            # un post de moins d'une heure n'a pas encore ses votes
@@ -329,6 +334,11 @@ TASK_ROUTES = {
     # ce secours échoue aussi, le contenu reste « créé mais non vérifié ».
     "challenge": [("gemini", GEMINI_LITE_MODEL)],
 }
+# v2.11.4 : ordre de la route des posts. Défaut (False) inchangé : Gemini, puis Groq fort. POST_GROQ_FIRST=True : Groq fort d'abord
+# (2 à 3 s par post d'après les logs), Gemini en second. Aucun autre couple n'est ajouté, la route reste de 2 couples.
+POST_GROQ_FIRST = os.getenv("POST_GROQ_FIRST", "False").strip().lower() in ("1", "true", "yes", "on")
+if POST_GROQ_FIRST:
+    TASK_ROUTES["post"] = [("groq", GROQ_STRONG_MODEL), ("gemini", GEMINI_POST_MODEL)]
 # Secours ultime, utilisé seulement si ENABLE_OPENROUTER est vrai ET que tous les couples de TASK_ROUTES ont échoué
 # ou sont indisponibles : un seul appel, jamais pour les posts, jamais gemma (429 permanents).
 TASK_ROUTES_SECOURS = {
@@ -3476,6 +3486,8 @@ POST_FORMAT_WEIGHTS = {
 POST_REF_FORMATS = ("thesis", "scenario", "counter", "measure", "tradeoff")
 POST_LENGTH = {"question": (250, 900)}          # (minimum, maximum) de caractères du corps ; défaut ci-dessous
 POST_LENGTH_DEFAULT = (450, 1500)
+POST_TRIM_MAX_RATIO = 2.0      # v2.11.4 : un brouillon plus de 2 fois trop long a dérapé : rejeté, pas raccourci
+POST_TRIM_TRIES = 4            # v2.11.4 : versions raccourcies jugées au plus par brouillon
 POST_MIN_SENTENCES = 4
 POST_RETRY_GAP = 600           # brouillon rejeté (format, longueur) : nouvel essai dans 10 min, pas 30
 POST_RETRY_MAX = 3             # au plus 3 brouillons rejetés de suite, ensuite attente normale (anti-boucle LLM)
@@ -3702,6 +3714,59 @@ def parse_post(text):
     return title, content
 
 
+def post_blocks(body):
+    """v2.11.4 : le corps d'un post en blocs entiers. Un bloc = un paragraphe (séparé du suivant par une ligne vide) ou un
+    bloc de code (``` … ```), qui reste UN bloc même s'il contient des lignes vides."""
+    blocks, current, in_fence = [], [], False
+    for line in str(body or "").split("\n"):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        if not line.strip() and not in_fence:
+            if current:
+                blocks.append("\n".join(current).strip())
+                current = []
+            continue
+        current.append(line.rstrip())
+    if current:
+        blocks.append("\n".join(current).strip())
+    return [block for block in blocks if block]
+
+
+def trim_post_text(text, fmt, valid):
+    """v2.11.4 : brouillon de post trop long -> le même post raccourci, SANS appel LLM. Le titre ne change pas ; le corps garde
+    des blocs ENTIERS (on retire les derniers paragraphes, jamais un bloc de code coupé), puis, à défaut, des phrases entières.
+    Chaque version est jugée par `valid(texte) -> bool` (les mêmes contrôles qu'un brouillon ordinaire : paragraphes, phrases,
+    fin propre, question, mots interdits, répétition) et la première qui passe est rendue. Retourne None si le brouillon n'est
+    pas trop long, s'il dépasse POST_TRIM_MAX_RATIO fois la limite (il a dérapé, on ne le sauve pas) ou si aucune version ne passe."""
+    parsed = parse_post(text)
+    if not parsed:
+        return None
+    title, body = parsed[0].strip(), parsed[1].strip()
+    minimum, maximum = POST_LENGTH.get(fmt, POST_LENGTH_DEFAULT)
+    if not maximum < len(body) <= maximum * POST_TRIM_MAX_RATIO:
+        return None
+    blocks = post_blocks(body)
+    prefixes = ["\n\n".join(blocks[:count]) for count in range(len(blocks) - 1, 0, -1)]      # les derniers paragraphes en moins
+    attempts = prefixes
+    if fmt == "question":       # le format question doit finir par la question : on retire d'abord des paragraphes du milieu
+        keep_last = ["\n\n".join(blocks[:count] + blocks[-1:]) for count in range(len(blocks) - 2, 0, -1)]
+        attempts = keep_last + prefixes
+    cut = complete_sentences(body[:maximum])       # à défaut : des phrases entières
+    if cut:
+        attempts = attempts + [cut]
+    tried = 0
+    for candidate in attempts:
+        if not minimum <= len(candidate) <= maximum:
+            continue
+        tried += 1
+        shorter = f"TITLE: {title}\nBODY: {candidate}"
+        if valid(shorter):
+            return shorter
+        if tried >= POST_TRIM_TRIES:
+            break
+    return None
+
+
 # --- Veille des posts chauds (zéro appel LLM : uniquement des posts déjà lus par scan) ---
 
 def hot_score(post):
@@ -3900,15 +3965,41 @@ def maybe_publish_post():
     logger.info("Post : format %s, langue %s, sujet %s, angle %s, référence %s", fmt, lang, subject,
                 angle[0] if angle else "aucun", "oui" if ref else "non")
 
+    box = {}        # v2.11.4 : brouillon raccourci ; le texte accepté remplace celui du modèle
+
     def check(text):
-        problem = post_problem(parse_post(text), fmt, facts_text)
+        box.pop("text", None)
+        parsed_draft = parse_post(text)
+        problem = post_problem(parsed_draft, fmt, facts_text)
+        tried_trim, last_reason = False, []
+        too_long = bool(parsed_draft) and len(parsed_draft[1].strip()) > POST_LENGTH.get(fmt, POST_LENGTH_DEFAULT)[1]
+
+        def valid(candidate):         # mêmes contrôles que pour un brouillon ordinaire ; garde la dernière raison pour le log
+            last_reason[:] = [post_problem(parse_post(candidate), fmt, facts_text)]
+            return last_reason[0] is None
+
+        if problem and ENABLE_POST_TRIM and too_long and problem.startswith("corps hors limites"):
+            tried_trim = True
+            shorter = trim_post_text(text, fmt, valid)
+            if shorter:
+                logger.info(
+                    "Brouillon de post raccourci : %s → %s caractères (paragraphes entiers conservés, aucun appel LLM)",
+                    len(parsed_draft[1].strip()), len(parse_post(shorter)[1]),
+                )
+                box["text"] = shorter
+                return True
         if problem:
-            logger.info("Brouillon de post rejeté : %s", problem)
+            logger.info(
+                "Brouillon de post rejeté : %s%s", problem,
+                (" ; raccourcissement impossible" + (f" ({last_reason[0]})" if last_reason and last_reason[0] else "")) if tried_trim else "",
+            )
         return problem is None
 
     raw = generate(
         "post", build_post_prompt(fmt, lang, subject, ref, facts_text, lessons_text, angle=angle), check=check, system=POST_SYSTEM,
     )
+    if raw and raw != SKIP and box.get("text"):
+        raw = box["text"]
     parsed = parse_post(raw) if raw and raw != SKIP else None
     status = False
     mention_used = False
@@ -5764,6 +5855,11 @@ def dakarmind_loop():
         "active" if (ENABLE_DIALOGUE and dialogue is not None) else "coupée ou fichier absent",
         "oui" if (ENABLE_TOPIC_WIDENING and angles is not None) else "non",
         "actives" if ENABLE_LEDGER_POSTS else "coupées", "actifs" if plus.ENABLE_DIAGNOSTICS else "coupés",
+    )
+    logger.info(
+        "v2.11.4 : posts trop longs %s | route des posts (ordre réel) : %s",
+        "raccourcis sans appel LLM" if ENABLE_POST_TRIM else "rejetés (raccourcissement coupé)",
+        " puis ".join(f"{p}/{m}" for p, m in TASK_ROUTES["post"]),
     )
     plus.log_plus_startup(META)
     check_gemini_models()
