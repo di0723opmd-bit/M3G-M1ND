@@ -1,33 +1,40 @@
-"""dakarmind_dashboard.py 1.0.0 : page de suivi /tableau pour DakarMind (greffe facultative, lecture seule, aucun appel réseau).
+"""dakarmind_dashboard.py 2.0.0 : tableau de bord /tableau à onglets pour DakarMind (greffe facultative, lecture seule).
 
-Elle montre : statut, vraie dernière publication, état de chaque fournisseur LLM, file, sauvegardes, bande passante SORTANTE
-estimée par destination, dernières erreurs. Elle ne montre jamais de clé, de variable d'environnement ni le texte des brouillons.
+Onglets : Vue d'ensemble (compteurs à l'instant T, plafonds, « pourquoi ne publie-t-il pas »), Activité (heure par heure, 14 jours),
+Modèles (appels et échecs par fournisseur et modèle, 7 jours), Conversations (mémoire du fil), Bande passante (30 jours, projection),
+Mémoire (leçons, tics, vérification), Journal (événements filtrables).
 
-Accès : variable DASHBOARD_TOKEN ; jeton accepté dans l'en-tête Authorization: Bearer ou X-Dashboard-Token, ou par un formulaire
-(cookie HttpOnly qui ne contient PAS le jeton mais une empreinte HMAC). Jeton absent ou faux : 404. Essais ratés limités par adresse.
+Aucune clé, aucune variable d'environnement, aucun texte de brouillon n'est affiché. Aucun script externe : un peu de JavaScript
+intégré (onglets, filtres, actualisation) protégé par un nonce ; sans JavaScript, tous les onglets s'affichent à la suite.
 
-Bande passante : Render ne facture que ce que le service ENVOIE. Le compteur additionne la taille des corps de requêtes envoyés
-(requests, et httpx s'il est installé) par nom d'hôte, plus les réponses servies par Flask. C'est une ESTIMATION, pas le compteur de
-Render (en-têtes, TLS et DNS non comptés). Aucune adresse complète, aucun en-tête ni corps n'est enregistré.
+Accès : variable DASHBOARD_TOKEN (16 caractères au moins) ; jeton dans l'en-tête Authorization: Bearer ou X-Dashboard-Token, ou par
+formulaire (cookie HttpOnly qui contient une empreinte HMAC, jamais le jeton). Jeton absent ou faux : 404. Essais ratés limités par IP.
+
+Historique : META["dash"] (publications par jour et par heure, appels LLM par jour et par modèle, octets par jour, 150 derniers
+événements) : une quinzaine de Ko, sauvegardés avec l'état. Bande passante : ESTIMATION des octets envoyés par ce service
+(corps des requêtes et réponses servies), pas le compteur de Render (en-têtes, TLS et DNS non comptés).
 """
 
+import calendar
 import hashlib
 import hmac
 import html
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 logger = logging.getLogger("dakarmind")
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 STARTED = time.time()
 LOCK = threading.RLock()
 RESPONSES_HOST = "(réponses servies)"
+DAYS_KEEP, BW_DAYS_KEEP, EVENTS_KEEP, JOURNAL_KEEP = 14, 45, 150, 300
 
 
 def _int(name, default):
@@ -42,6 +49,105 @@ def _float(name, default):
         return float(os.getenv(name, str(default)))
     except ValueError:
         return default
+
+
+def _num(value, default=0):
+    try:
+        if isinstance(value, bool):
+            return default
+        return float(value) if isinstance(value, float) else int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _today():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+# --------------------------------------------------------------------------- historique persistant (META["dash"])
+
+def _hist(meta):
+    """META["dash"] toujours bien typé, même après un état venu d'une autre version."""
+    box = meta.get("dash") if isinstance(meta, dict) else None
+    if not isinstance(box, dict):
+        box = {}
+        if isinstance(meta, dict):
+            meta["dash"] = box
+    for key, kind in (("days", dict), ("bw", dict), ("llm", dict), ("ev", list)):
+        if not isinstance(box.get(key), kind):
+            box[key] = kind()
+    return box
+
+
+def _prune(box):
+    for key, keep in (("days", DAYS_KEEP), ("llm", DAYS_KEEP), ("bw", BW_DAYS_KEEP)):
+        if len(box[key]) > keep:
+            for old in sorted(box[key])[:-keep]:
+                box[key].pop(old, None)
+    del box["ev"][:-EVENTS_KEEP]
+
+
+def _day_box(box, day):
+    entry = box["days"].get(day)
+    if not isinstance(entry, dict):
+        entry = box["days"][day] = {}
+    for key in ("post", "comment", "unverified"):
+        if not isinstance(entry.get(key), int) or isinstance(entry.get(key), bool):
+            entry[key] = 0
+    for key in ("hp", "hc"):
+        if not (isinstance(entry.get(key), list) and len(entry[key]) == 24 and all(isinstance(x, int) for x in entry[key])):
+            entry[key] = [0] * 24
+    return entry
+
+
+def note_published(meta, kind):
+    """Une publication réussie (« post », « comment » ou « unverified ») : vraie heure, compteur du jour et de l'heure, événement."""
+    try:
+        if kind not in ("post", "comment", "unverified") or not isinstance(meta, dict):
+            return
+        with LOCK:
+            now = time.time()
+            stamp = meta.get("published")
+            if not isinstance(stamp, dict):
+                stamp = meta["published"] = {}
+            stamp[kind] = now
+            box = _hist(meta)
+            moment = datetime.now(timezone.utc)
+            entry = _day_box(box, moment.strftime("%Y-%m-%d"))
+            entry[kind] += 1
+            if kind == "post":
+                entry["hp"][moment.hour] += 1
+            elif kind == "comment":
+                entry["hc"][moment.hour] += 1
+            box["ev"].append([int(now), kind])
+            _prune(box)
+    except Exception:                              # noqa: BLE001
+        return
+
+
+def note_llm(meta, provider, model, ok, detail=""):
+    """Un appel LLM terminé (réussi ou non) : compteur du jour par fournisseur/modèle et dernière erreur courte."""
+    try:
+        if not isinstance(meta, dict):
+            return
+        with LOCK:
+            box = _hist(meta)
+            day = box["llm"].setdefault(_today(), {})
+            key = f"{str(provider)[:20]}/{str(model)[:60]}"
+            row = day.get(key)
+            if not (isinstance(row, list) and len(row) == 4):
+                row = day[key] = [0, 0, "", 0]
+            row[0] = _num(row[0]) + 1
+            if not ok:
+                row[1] = _num(row[1]) + 1
+                row[2] = str(detail or "")[:60]
+                row[3] = int(time.time())
+            if len(day) > 40:                      # mémoire bornée
+                for old in sorted(day, key=lambda k: -_num(day[k][0] if isinstance(day[k], list) else 0))[40:]:
+                    day.pop(old, None)
+            _prune(box)
+    except Exception:                              # noqa: BLE001
+        return
 
 
 # --------------------------------------------------------------------------- bande passante sortante
@@ -59,10 +165,6 @@ class Meter:
     def _month():
         return datetime.now(timezone.utc).strftime("%Y-%m")
 
-    @staticmethod
-    def _day():
-        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
     def add(self, host, size):
         """Jamais d'exception vers l'appelant."""
         try:
@@ -71,7 +173,7 @@ class Meter:
             if size <= 0:
                 return
             with LOCK:
-                day = self._day()
+                day = _today()
                 if self.today["day"] != day:
                     self.today = {"day": day, "hosts": {}}
                 self.today["hosts"][host] = self.today["hosts"].get(host, 0) + size
@@ -81,17 +183,20 @@ class Meter:
                     if not isinstance(box, dict) or box.get("month") != month or not isinstance(box.get("hosts"), dict):
                         box = self.meta["bandwidth"] = {"month": month, "hosts": {}}
                     box["hosts"][host] = int(box["hosts"].get(host, 0)) + size
+                    hist = _hist(self.meta)
+                    hist["bw"][day] = int(_num(hist["bw"].get(day))) + size
         except Exception:                          # noqa: BLE001
             return
 
     def snapshot(self):
         with LOCK:
-            month = {}
-            if isinstance(self.meta, dict) and isinstance(self.meta.get("bandwidth"), dict) \
-                    and self.meta["bandwidth"].get("month") == self._month():
-                month = dict(self.meta["bandwidth"].get("hosts") or {})
-            day = dict(self.today["hosts"]) if self.today["day"] == self._day() else {}
-        return {"day": day, "month": month}
+            month, history = {}, {}
+            if isinstance(self.meta, dict):
+                if isinstance(self.meta.get("bandwidth"), dict) and self.meta["bandwidth"].get("month") == self._month():
+                    month = dict(self.meta["bandwidth"].get("hosts") or {})
+                history = {k: int(_num(v)) for k, v in _hist(self.meta)["bw"].items()}
+            day = dict(self.today["hosts"]) if self.today["day"] == _today() else {}
+        return {"day": day, "month": month, "history": history}
 
 
 METER = Meter()
@@ -134,8 +239,7 @@ def install_hooks():
 
         def send_httpx(self, request, *args, **kwargs):
             try:
-                content = getattr(request, "_content", None)
-                METER.add(getattr(request.url, "host", "?"), _body_size(content))
+                METER.add(getattr(request.url, "host", "?"), _body_size(getattr(request, "_content", None)))
             except Exception:                      # noqa: BLE001
                 pass
             return original_httpx(self, request, *args, **kwargs)
@@ -148,17 +252,21 @@ def install_hooks():
 # --------------------------------------------------------------------------- journal en mémoire
 
 PROVIDERS_SEEN = {}        # fournisseur -> {"error": motif court, "at": epoch}
-STATS = {"candidates": None, "pending": None, "read_at": 0.0, "saved": {}}
+STATS = {"candidates": None, "read_at": 0.0, "saved": {}}
 LLM_FAIL_RE = re.compile(r"^LLM (\w+)/(\S+) \[(\w+)\] échec \((.*?)\)(?: \||$)")
 READ_RE = re.compile(r"^Lecture : (\d+) posts, (\d+) réponses possibles")
 SAVE_RE = re.compile(r"^État sauvegardé dans (Supabase|le Gist) \((\d+) Ko")
+JOURNAL_RE = re.compile(r"^(Envoi de ce tour|Commentaires :|Posts :|Aujourd'hui \(UTC\)|Exploration|État sauvegardé|Sauvegardes|"
+                        r"Mémoire du fil|Conversation|Tableau|Circuit|Silent|Suivi|Diagnostic|Collecte)")
+PUB_RE = re.compile(r"^(Envoi de ce tour|Commentaires :|Posts :|Aujourd'hui \(UTC\))")
 
 
 class LogRing(logging.Handler):
     def __init__(self, scrub):
         super().__init__(level=logging.INFO)
         self.scrub = scrub
-        self.lines = deque(maxlen=50)
+        self.lines = deque(maxlen=50)              # alertes (WARNING et plus)
+        self.journal = deque(maxlen=JOURNAL_KEEP)  # (epoch, genre, texte)
 
     def emit(self, record):
         try:
@@ -173,26 +281,18 @@ class LogRing(logging.Handler):
             found = SAVE_RE.match(message)
             if found:
                 STATS["saved"][found.group(1)] = {"kb": int(found.group(2)), "at": now}
-            if record.levelno >= logging.WARNING:
+            warn = record.levelno >= logging.WARNING
+            if warn:
                 stamp = datetime.fromtimestamp(record.created, timezone.utc).strftime("%H:%M:%S")
                 self.lines.append(f"{stamp} {record.levelname} {self.scrub(message)[:300]}")
+            if warn or JOURNAL_RE.match(message):
+                kind = "err" if warn else ("pub" if PUB_RE.match(message) else ("save" if message.startswith(("État sauvegardé", "Sauvegardes")) else "other"))
+                self.journal.append((now, kind, self.scrub(message)[:220]))
         except Exception:                          # noqa: BLE001
             return
 
 
 RING = None
-
-
-def note_published(meta, kind):
-    """Vraie heure d'une publication réussie (« post », « comment » ou « unverified »), sauvegardée avec l'état."""
-    try:
-        if kind in ("post", "comment", "unverified") and isinstance(meta, dict):
-            box = meta.get("published")
-            if not isinstance(box, dict):
-                box = meta["published"] = {}
-            box[kind] = time.time()
-    except Exception:                              # noqa: BLE001
-        return
 
 
 # --------------------------------------------------------------------------- accès
@@ -239,7 +339,10 @@ def _authorized(request, token):
     return bool(cookie) and hmac.compare_digest(cookie.encode("utf-8"), _cookie_value(token).encode("utf-8"))
 
 
-# --------------------------------------------------------------------------- page
+# --------------------------------------------------------------------------- composants d'affichage
+
+e = html.escape
+
 
 def _ago(epoch, now):
     if not epoch:
@@ -261,69 +364,385 @@ def _color(hours):
 
 
 def _mb(size):
-    return f"{size / 1048576:.2f} Mo"
+    return f"{size / 1048576:.2f} Mo" if size < 1073741824 else f"{size / 1073741824:.2f} Go"
 
 
-def render(ctx):
-    """ctx : dict préparé par snapshot(). Tout le texte affiché passe par html.escape."""
-    e = html.escape
-    now = ctx["now"]
-    rows = []
+def _pct_cls(share):
+    return "red" if share >= 0.85 else ("orange" if share >= 0.6 else "green")
 
-    def section(title, body):
-        rows.append(f"<section><h2>{e(title)}</h2>{body}</section>")
 
-    up = now - STARTED
-    section("Statut", f"<p>{e(ctx['agent'])} · version {e(ctx['version'])} · en ligne depuis {up / 3600:.1f} h · tableau {VERSION}</p>")
-    act = []
-    for kind, label in (("post", "Dernier post"), ("comment", "Dernier commentaire"), ("unverified", "Dernier non vérifié")):
-        text, hours = _ago(ctx["published"].get(kind), now)
-        act.append(f"<tr><td>{e(label)}</td><td class='{_color(hours) if kind != 'unverified' else 'grey'}'>{e(text)}</td></tr>")
-    section("Activité réelle (publications réussies)", f"<table>{''.join(act)}</table>"
-            f"<p class='note'>Seuils : orange {_float('DASH_WARN_HOURS', 3):g} h, rouge {_float('DASH_RED_HOURS', 6):g} h. "
-            "Les heures commencent après la première publication suivie par cette version.</p>")
+def _tile(label, value, sub="", share=None, cls=""):
+    bar = ""
+    if share is not None:
+        share = max(0.0, min(1.0, float(share)))
+        bar = f"<div class='bar'><i class='{_pct_cls(share)}b' style='width:{int(share * 100)}%'></i></div>"
+    return (f"<div class='tile'><div class='lab'>{e(label)}</div><div class='val {cls}'>{e(str(value))}</div>"
+            f"<div class='sub'>{e(sub)}</div>{bar}</div>")
+
+
+def _table(head, rows, cls=""):
+    if not rows:
+        return "<p class='note'>Rien à montrer pour le moment.</p>"
+    th = "".join(f"<th>{e(h)}</th>" for h in head)
+    body = "".join("<tr>" + "".join(c if isinstance(c, _Raw) else f"<td>{e(str(c))}</td>" for c in row) + "</tr>" for row in rows)
+    return f"<div class='scroll'><table class='{cls}'><tr>{th}</tr>{body}</table></div>"
+
+
+class _Raw(str):
+    """Cellule déjà construite (HTML sûr fabriqué ici, valeurs échappées avant)."""
+
+
+def _cell(text, cls=""):
+    return _Raw(f"<td class='{cls}'>{e(str(text))}</td>")
+
+
+def _svg_bars(series, labels, width=640, height=140, limit=None, unit=""):
+    """Histogramme empilé en SVG. series : liste de (classe CSS, valeurs). Aucune donnée externe dans le SVG hors nombres."""
+    n = len(labels)
+    if not n:
+        return ""
+    totals = [sum(float(s[1][i]) for s in series) for i in range(n)]
+    top = max(totals + [float(limit or 0), 1e-9])
+    pad_l, pad_b, pad_t = 6, 18, 8
+    slot = (width - pad_l) / n
+    barw = max(2.0, slot * 0.72)
+    parts = [f"<svg viewBox='0 0 {width} {height}' class='chart' role='img' aria-label='histogramme'>"]
+    base = height - pad_b
+    plot = base - pad_t
+    for i in range(n):
+        x = pad_l + i * slot + (slot - barw) / 2
+        y = base
+        for cls, values in series:
+            h = float(values[i]) / top * plot
+            if h > 0:
+                y -= h
+                parts.append(f"<rect class='{cls}' x='{x:.1f}' y='{y:.1f}' width='{barw:.1f}' height='{h:.1f}'/>")
+        step = 1 if n <= 12 else (2 if n <= 24 else 5)
+        if i % step == 0:
+            parts.append(f"<text x='{x + barw / 2:.1f}' y='{height - 4}' text-anchor='middle'>{e(str(labels[i]))}</text>")
+    if limit:
+        ly = base - float(limit) / top * plot
+        parts.append(f"<line class='lim' x1='{pad_l}' x2='{width}' y1='{ly:.1f}' y2='{ly:.1f}'/>")
+        parts.append(f"<text class='limt' x='{width - 2}' y='{(ly - 3) if ly > 16 else (ly + 10):.1f}' text-anchor='end'>{e(f'{limit:g}{unit}')}</text>")
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+# --------------------------------------------------------------------------- onglets
+
+def tab_overview(ctx):
+    now, ctr, lim, pub = ctx["now"], ctx["counter"], ctx["limits"], ctx["published"]
+    posts, comments = int(_num(ctr.get("posts"))), int(_num(ctr.get("count")))
+    verdict_cls, verdict = "green", "Tout est en ordre : il peut publier à son prochain cycle."
+    blockers = ctx.get("blockers") or []
+    levels = [b.get("l") for b in blockers if isinstance(b, dict)]
+    if "bad" in levels:
+        verdict_cls, verdict = "red", "Il est bloqué : voir la liste ci-dessous."
+    elif "warn" in levels:
+        verdict_cls, verdict = "orange", "Il ralentit : voir la liste ci-dessous."
+    elif "info" in levels:
+        verdict_cls, verdict = "grey", "Il attend (cadence normale) : voir la liste ci-dessous."
+    out = [f"<div class='banner {verdict_cls}'>{e(verdict)}</div>"]
+    last_post, hp = _ago(pub.get("post"), now)
+    last_comment, hc = _ago(pub.get("comment"), now)
+    win = ctx["windows"]
+    tiles = [
+        _tile("Posts aujourd'hui", f"{posts} / {lim['posts_day']}", f"cette heure : {int(_num(ctr.get('posts_hour')))} / {lim['posts_hour']}"
+              f" · fenêtre : {ctx['post_in_window']} / {lim['post_window_max']}", posts / max(1, lim["posts_day"])),
+        _tile("Commentaires aujourd'hui", f"{comments} / {lim['comments_day']}", f"cette heure : {int(_num(ctr.get('count_hour')))} / {lim['comments_hour']}",
+              comments / max(1, lim["comments_day"])),
+        _tile("Vérifiés / non vérifiés", f"{int(_num(ctr.get('cv')))+int(_num(ctr.get('pv')))} / {int(_num(ctr.get('cu')))+int(_num(ctr.get('pu')))}",
+              f"commentaires {int(_num(ctr.get('cv')))}/{int(_num(ctr.get('cu')))} · posts {int(_num(ctr.get('pv')))}/{int(_num(ctr.get('pu')))}"),
+        _tile("Dernier post", last_post, "publié avec succès", cls=_color(hp)),
+        _tile("Dernier commentaire", last_comment, "publié avec succès", cls=_color(hc)),
+        _tile("Fenêtre (UTC)", "active" if win["in_active"] else "exploration",
+              ("posts permis" if win["in_post"] else "commentaires seulement") if win["in_active"] else f"reprise à {win['next_start']:02d} h"),
+    ]
+    ops = ctx.get("ops") or {}
+    loop = ops.get("loop") if isinstance(ops.get("loop"), dict) else {}
+    if loop:
+        cycle = loop.get("last_cycle_at")
+        age = ""
+        try:
+            age = _ago(datetime.fromisoformat(str(cycle)).timestamp(), now)[0] if cycle else "?"
+        except ValueError:
+            age = "?"
+        tiles.append(_tile("Boucle", f"{int(_num(loop.get('cycles')))} cycles", f"dernier : {age} · erreurs {int(_num(loop.get('errors')))}"))
+    out.append("<div class='tiles'>" + "".join(tiles) + "</div>")
+    if blockers:
+        items = "".join(f"<li class='{e(str(b.get('l', 'info')))}'>{e(str(b.get('t', '')))}</li>" for b in blockers if isinstance(b, dict))
+        out.append(f"<h3>Pourquoi il ne publie pas maintenant</h3><ul class='why'>{items}</ul>")
     prov = []
     for name, st in sorted(ctx["providers"].items()):
         cool = max(0, float(st.get("cooldown_until", 0) or 0) - now)
-        seen = PROVIDERS_SEEN.get(name) or {}
-        err = f"{e(seen.get('error', ''))} ({_ago(seen.get('at'), now)[0]})" if seen else "—"
-        prov.append(f"<tr><td>{e(name)}</td><td>{int(st.get('calls', 0))}</td><td>{int(st.get('ok', 0))}</td><td>{int(st.get('fails', 0))}</td>"
-                    f"<td class='{'red' if cool else 'green'}'>{('pause ' + str(int(cool // 60)) + ' min') if cool else 'libre'}</td><td>{err}</td></tr>")
-    section("Fournisseurs LLM", "<table><tr><th>Nom</th><th>Appels</th><th>Réussis</th><th>Échecs</th><th>Cooldown</th><th>Dernière erreur</th></tr>"
-            + "".join(prov) + "</table>")
-    pending = STATS.get("candidates")
-    section("File", f"<table><tr><td>Réponses possibles au dernier cycle</td><td>{e(str(pending) if pending is not None else 'inconnu')}</td></tr>"
-            f"<tr><td>Brouillons parqués</td><td>{int(ctx['parked'])}</td></tr>"
-            f"<tr><td>Créés mais non vérifiés</td><td>{int(ctx['unverified'])}</td></tr></table>")
-    saved = []
-    for name in ("Supabase", "le Gist"):
-        info = STATS["saved"].get(name)
-        saved.append(f"<tr><td>{e(name)}</td><td>{info['kb']} Ko</td><td>il y a {e(_ago(info['at'], now)[0])}</td></tr>" if info
-                     else f"<tr><td>{e(name)}</td><td>—</td><td>pas encore vue depuis le démarrage</td></tr>")
-    section("Sauvegardes d'état", "<table>" + "".join(saved) + "</table>")
+        budget = int(ctx["budgets"].get(name, 0) or 0)
+        used = int(st.get("calls" if name == "cohere" else "ok", 0))
+        prov.append([name, _cell(f"{used}/{budget}" if budget else str(used)), int(st.get("fails", 0)),
+                     _cell(f"pause {int(cool // 60)} min" if cool else "libre", "red" if cool else "green")])
+    out.append("<h3>Fournisseurs LLM (jour de quota en cours)</h3>" + _table(["Nom", "Utilisé / budget", "Échecs", "État"], prov))
     bw = ctx["bandwidth"]
+    total, limit = sum(bw["month"].values()), _float("DASH_BANDWIDTH_GB", 5.0) * 1073741824
+    out.append(f"<p class='{_pct_cls(total / limit if limit else 0)}'>Bande passante ce mois (ce service) : {e(_mb(total))} sur {limit / 1073741824:g} Go.</p>")
+    return "".join(out)
+
+
+def tab_activity(ctx):
+    now = ctx["now"]
+    hist = ctx["hist"]
+    today = hist["days"].get(_today()) or {}
+    hp = today.get("hp") if isinstance(today.get("hp"), list) and len(today["hp"]) == 24 else [0] * 24
+    hc = today.get("hc") if isinstance(today.get("hc"), list) and len(today["hc"]) == 24 else [0] * 24
+    out = ["<h3>Aujourd'hui, heure par heure (UTC = Dakar)</h3>",
+           _svg_bars([("bp", hp), ("bc", hc)], list(range(24)), height=150),
+           "<p class='note'><span class='dot bpd'></span> posts <span class='dot bcd'></span> commentaires. "
+           "Compté depuis le déploiement de cette version : une publication d'avant n'y figure pas.</p>"]
+    days = sorted(hist["days"], reverse=True)[:14]
+    rows = []
+    for day in days:
+        d = hist["days"][day]
+        rows.append([day, int(_num(d.get("post"))), int(_num(d.get("comment"))), int(_num(d.get("unverified")))])
+    out.append("<h3>14 derniers jours</h3>" + _table(["Jour (UTC)", "Posts", "Commentaires", "Non vérifiés"], rows))
+    if len(days) >= 2:
+        ordered = sorted(days)
+        out.append(_svg_bars([("bp", [int(_num(hist['days'][d].get('post'))) for d in ordered]),
+                              ("bc", [int(_num(hist['days'][d].get('comment'))) for d in ordered])],
+                             [d[5:] for d in ordered], height=130))
+    events = []
+    for epoch, kind in list(reversed(hist["ev"]))[:25]:
+        label = {"post": "Post publié", "comment": "Commentaire publié", "unverified": "Créé, non vérifié"}.get(kind, str(kind))
+        events.append([datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%d/%m %H:%M:%S"), label, f"il y a {_ago(epoch, now)[0]}"])
+    out.append("<h3>Dernières publications</h3>" + _table(["Heure (UTC)", "Quoi", "Il y a"], events))
+    titles = ctx.get("threads") or []
+    if titles:
+        out.append("<h3>Mes derniers posts (titres)</h3><ul class='plain'>" + "".join(f"<li>{e(str(t))}</li>" for t in titles[:15]) + "</ul>")
+    return "".join(out)
+
+
+def tab_models(ctx):
+    now, hist = ctx["now"], ctx["hist"]
+    day_keys = sorted(hist["llm"], reverse=True)[:7]
+    today = hist["llm"].get(_today()) or {}
+    cds = ctx.get("model_cooldowns") or {}
+    rows = []
+    for key, row in sorted(today.items(), key=lambda kv: -_num(kv[1][0] if isinstance(kv[1], list) and kv[1] else 0)):
+        if not (isinstance(row, list) and len(row) == 4):
+            continue
+        calls, fails = int(_num(row[0])), int(_num(row[1]))
+        ok_rate = f"{round(100 * (calls - fails) / calls)} %" if calls else "—"
+        left = max(0, int(_num(cds.get(key))))
+        err = f"{row[2]} (il y a {_ago(row[3], now)[0]})" if row[2] else "—"
+        rows.append([key, calls, fails, _cell(ok_rate, "green" if calls and fails / calls < 0.2 else ("orange" if calls and fails / calls < 0.5 else "red")),
+                     _cell(f"pause {left // 60} min" if left else "libre", "red" if left else "green"), err])
+    out = ["<h3>Aujourd'hui, par fournisseur et modèle</h3>",
+           _table(["Fournisseur/modèle", "Appels", "Échecs", "Réussite", "État", "Dernière erreur"], rows),
+           "<p class='note'>Compté depuis le déploiement de cette version (les compteurs du jour de quota du fournisseur sont dans « Vue d'ensemble »).</p>"]
+    keys = sorted({k for d in day_keys for k in (hist["llm"].get(d) or {})})
+    if keys and day_keys:
+        order = sorted(day_keys)
+        head = ["Fournisseur/modèle"] + [d[5:] for d in order]
+        grid = []
+        for k in keys:
+            line = [k]
+            for d in order:
+                row = (hist["llm"].get(d) or {}).get(k)
+                if isinstance(row, list) and len(row) == 4:
+                    c, f = int(_num(row[0])), int(_num(row[1]))
+                    line.append(_cell(f"{c}" + (f" ({f}✗)" if f else ""), "red" if f and f / max(1, c) >= 0.5 else ""))
+                else:
+                    line.append(_cell("·", "grey"))
+            grid.append(line)
+        out.append("<h3>7 derniers jours : appels (et échecs ✗)</h3>" + _table(head, grid))
+    co = ctx.get("cohere") or {}
+    if co:
+        out.append("<h3>Cohere (clé d'essai : 1 000 appels par mois)</h3>" + _table(
+            ["Tentés", "Réussis", "Échecs", "429", "Délais dépassés", "Latence moy. (ms)"],
+            [[int(_num(co.get("cohere_calls_attempted"))), int(_num(co.get("cohere_calls_success"))), int(_num(co.get("cohere_calls_failed"))),
+              int(_num(co.get("cohere_calls_429"))), int(_num(co.get("cohere_calls_timeout"))), int(_num(co.get("cohere_average_latency_ms")))]]))
+    return "".join(out)
+
+
+def tab_conversations(ctx):
+    conv = ctx.get("conv")
+    head = ctx.get("conv_state") or {}
+    out = [f"<p class='note'>Mémoire du fil : {e(str(head.get('mode', 'inconnue')))}. Une ligne par (fil, interlocuteur) ; "
+           "les textes viennent en partie des interlocuteurs et sont affichés tels quels, échappés.</p>"]
+    if conv is None:
+        return "".join(out) + "<p class='note'>Mémoire du fil non branchée sur cette version.</p>"
+    rows = []
+    for item in conv:
+        pending = "; ".join(item.get("pending") or []) or "—"
+        rows.append([item.get("who", "?"), _cell(str(item.get("thread", ""))[:10], "grey"), item.get("fois", 0), item.get("opened", 0),
+                     item.get("handled", 0), item.get("sources", 0), pending[:140], (item.get("position") or "—")[:140], item.get("ago", "")])
+    out.append(_table(["Interlocuteur", "Fil", "Question laissée sans réponse (fois)", "Points ouverts", "Points traités", "Sources citées",
+                       "Mes questions en attente", "Dernière position défendue", "Mis à jour"], rows))
+    return "".join(out)
+
+
+def tab_bandwidth(ctx):
+    bw = ctx["bandwidth"]
+    now = datetime.now(timezone.utc)
     limit = _float("DASH_BANDWIDTH_GB", 5.0) * 1073741824
     total = sum(bw["month"].values())
     share = total / limit if limit else 0
-    cls = "red" if share > 0.85 else ("orange" if share > 0.6 else "green")
-    lines = "".join(f"<tr><td>{e(h)}</td><td>{_mb(bw['day'].get(h, 0))}</td><td>{_mb(v)}</td></tr>"
-                    for h, v in sorted(bw["month"].items(), key=lambda kv: -kv[1])[:15])
-    section("Bande passante sortante (estimation de ce service)",
-            f"<p class='{cls}'>Ce mois : {_mb(total)} sur {limit / 1073741824:g} Go ({share * 100:.1f} %) — ce service seulement : "
-            "le quota Render est partagé par tout le workspace.</p>"
-            "<table><tr><th>Destination</th><th>Aujourd'hui</th><th>Ce mois</th></tr>" + lines + "</table>"
-            "<p class='note'>Estimation : corps des requêtes envoyées + réponses servies. En-têtes, TLS et DNS non comptés.</p>")
-    errors = "".join(f"<li>{e(line)}</li>" for line in list(RING.lines)[-50:]) if RING else ""
-    section("Dernières alertes (50 max, secrets masqués)", f"<ul class='log'>{errors or '<li>aucune</li>'}</ul>")
+    month_days = calendar.monthrange(now.year, now.month)[1]
+    history = bw["history"]
+    this_month = sorted(d for d in history if d.startswith(now.strftime("%Y-%m")))
+    projected = None
+    if this_month:
+        start = datetime.strptime(this_month[0], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        elapsed = max(0.25, (now - start).total_seconds() / 86400)
+        projected = total / elapsed * month_days
+    out = [f"<p class='{_pct_cls(share)}'>Ce mois : <b>{e(_mb(total))}</b> sur {limit / 1073741824:g} Go ({share * 100:.1f} %), "
+           "estimation de CE service ; le quota Render est partagé par tout le workspace.</p>"]
+    if projected is not None:
+        out.append(f"<p class='{_pct_cls(projected / limit if limit else 0)}'>Projection fin de mois (au rythme observé) : <b>{e(_mb(projected))}</b>.</p>")
+    days = [(now - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(29, -1, -1)]
+    values = [history.get(d, 0) / 1048576 for d in days]
+    out.append("<h3>30 derniers jours (Mo par jour)</h3>")
+    out.append(_svg_bars([("bb", values)], [d[8:] for d in days], height=150, limit=round(limit / 1048576 / month_days, 1), unit=" Mo"))
+    out.append("<p class='note'>La ligne est la part quotidienne si ce service était seul à consommer le quota (5 Go ÷ jours du mois).</p>")
+    rows = [[h, _mb(bw["day"].get(h, 0)), _mb(v), f"{(v / total * 100) if total else 0:.0f} %"] for h, v in sorted(bw["month"].items(), key=lambda kv: -kv[1])[:15]]
+    out.append("<h3>Par destination</h3>" + _table(["Destination", "Aujourd'hui", "Ce mois", "Part"], rows))
+    saved = []
+    for name in ("Supabase", "le Gist"):
+        info = STATS["saved"].get(name)
+        saved.append([name, f"{info['kb']} Ko" if info else "—", f"il y a {_ago(info['at'], time.time())[0]}" if info else "pas vue depuis le démarrage"])
+    out.append("<h3>Sauvegardes d'état</h3>" + _table(["Où", "Taille", "Dernière"], saved))
+    cfg = ctx.get("backup_cfg") or {}
+    if cfg:
+        out.append(f"<p class='note'>Réglages : Supabase toutes les {e(str(cfg.get('supabase_min', '?')))} min, Gist toutes les {e(str(cfg.get('gist_min', '?')))} min.</p>")
+    out.append("<p class='note'>Estimation : corps des requêtes envoyées + réponses servies. En-têtes, TLS et DNS non comptés. "
+               "L'historique est sauvegardé avec l'état : un redémarrage peut perdre la dernière heure.</p>")
+    return "".join(out)
+
+
+def tab_memory(ctx):
+    mem = ctx.get("memory") or {}
+    les = mem.get("lessons") or {}
+    out = []
+    total, mx = int(_num(les.get("total"))), int(_num(mem.get("lessons_max"), 0))
+    tiles = [
+        _tile("Leçons", f"{total}" + (f" / {mx}" if mx else ""), f"{int(_num(les.get('unused')))} jamais utilisées · {int(_num(les.get('linked')))} reliées",
+              total / mx if mx else None),
+        _tile("Positions publiées", int(_num(mem.get("positions"))), f"{int(_num(mem.get('challenged')))} contestées · {int(_num(mem.get('objections')))} objections reçues"),
+        _tile("Brouillons rejetés (7 j)", int(_num(mem.get("rej7"))), "pour répétition"),
+    ]
+    rate = mem.get("verif_rate")
+    tiles.append(_tile("Vérification des défis", f"{rate} %" if rate is not None else "n/a", f"sur {int(_num(mem.get('verif_done')))} contenus",
+                       (rate / 100) if isinstance(rate, int) else None))
+    out.append("<div class='tiles'>" + "".join(tiles) + "</div>")
+    topics = sorted((les.get("per_topic") or {}).items(), key=lambda kv: -_num(kv[1]))[:20]
+    if topics:
+        out.append("<h3>Leçons par sujet</h3>" + _table(["Sujet", "Leçons", "Part"], [[t, int(_num(c)), f"{(_num(c) / total * 100) if total else 0:.0f} %"] for t, c in topics]))
+    reps = mem.get("top_repeats") or []
+    out.append("<h3>Formules qui reviennent (tics)</h3>" + (_table(["Formule", "Textes"], [[r.get("phrase", ""), int(_num(r.get("count")))] for r in reps]) if reps
+                                                          else "<p class='note'>Aucune formule au-dessus du seuil.</p>"))
+    br = mem.get("breaker") or {}
+    out.append("<h3>Circuit breaker (défis)</h3>" + _table(["Série d'échecs", "Bloqué", "Pause restante"],
+                                                          [[int(_num(br.get("streak"))), "OUI" if br.get("blocked") else "non", f"{int(_num(br.get('pause_left')) // 60)} min"]]))
+    ver = mem.get("verification") or {}
+    if ver:
+        out.append("<h3>Contenus créés</h3>" + _table(["Créés", "Vérifiés", "Non vérifiés"], [[int(_num(ver.get("created"))), int(_num(ver.get("verified"))), int(_num(ver.get("unverified")))]]))
+    solver = mem.get("solver") or {}
+    if solver:
+        out.append("<h3>Défis par solveur</h3>" + _table(["Solveur", "Vérifiés", "Non vérifiés"], [[k, int(_num(v.get("verified"))), int(_num(v.get("unverified")))] for k, v in solver.items() if isinstance(v, dict)]))
+    subs = mem.get("submolts") or []
+    if subs:
+        out.append("<h3>Communautés suivies</h3><p>" + ", ".join(e(str(s)) for s in subs[:40]) + "</p>")
+    return "".join(out)
+
+
+def tab_journal(ctx):
+    items = []
+    for epoch, kind, text in reversed(ctx["journal"]):
+        stamp = datetime.fromtimestamp(epoch, timezone.utc).strftime("%d/%m %H:%M:%S")
+        items.append(f"<li data-k='{e(kind)}'><span class='ts'>{e(stamp)}</span> {e(text)}</li>")
+    bar = ("<div class='filters'><button data-f='all' class='on'>Tout</button><button data-f='err'>Erreurs</button>"
+           "<button data-f='pub'>Publications</button><button data-f='save'>Sauvegardes</button></div>")
+    note = "<p class='note'>300 derniers événements depuis le démarrage (mémoire du processus : un redémarrage les efface). Secrets masqués.</p>"
+    return bar + note + f"<ul class='log' id='jr'>{''.join(items) or '<li>aucun événement pour le moment</li>'}</ul>"
+
+
+TABS = (("vue", "Vue d'ensemble", tab_overview), ("act", "Activité", tab_activity), ("mod", "Modèles", tab_models),
+        ("conv", "Conversations", tab_conversations), ("bw", "Bande passante", tab_bandwidth), ("mem", "Mémoire", tab_memory),
+        ("jr", "Journal", tab_journal))
+
+CSS = """
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{font:15px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;margin:0;background:#0d1117;color:#e6edf3}
+header{padding:12px 16px 0;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline}
+h1{font-size:19px;margin:0}.meta{color:#8b98a5;font-size:12px}
+nav{position:sticky;top:0;z-index:5;background:#0d1117;display:flex;gap:4px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid #222b36}
+nav button{background:#161b22;color:#b6c2cf;border:1px solid #2a3441;border-radius:8px;padding:7px 12px;font:inherit;white-space:nowrap;cursor:pointer}
+nav button.on{background:#1f6feb;border-color:#1f6feb;color:#fff}
+main{padding:14px 16px 40px;max-width:1100px}
+h3{font-size:14px;color:#9fb3c8;margin:20px 0 8px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+.tile{background:#161b22;border:1px solid #222b36;border-radius:10px;padding:10px 12px}
+.lab{color:#8b98a5;font-size:12px}.val{font-size:24px;font-weight:650;margin:2px 0}.sub{color:#8b98a5;font-size:12px}
+.bar{height:5px;background:#222b36;border-radius:3px;margin-top:8px;overflow:hidden}.bar i{display:block;height:100%}
+.greenb{background:#3fb950}.orangeb{background:#d29922}.redb{background:#f85149}
+.banner{padding:12px 14px;border-radius:10px;margin:0 0 12px;font-weight:600;border:1px solid}
+.banner.green{background:#10261a;border-color:#238636;color:#7ee2a0}.banner.orange{background:#2b2109;border-color:#9e6a03;color:#f2cc60}
+.banner.red{background:#2d1013;border-color:#da3633;color:#ff9492}.banner.grey{background:#161b22;border-color:#30363d;color:#c9d1d9}
+.green{color:#3fb950}.orange{color:#d29922}.red{color:#f85149}.grey{color:#8b98a5}
+.why{list-style:none;padding:0;margin:0}.why li{padding:8px 12px;margin:0 0 6px;background:#161b22;border-left:4px solid #30363d;border-radius:6px}
+.why li.bad{border-color:#f85149}.why li.warn{border-color:#d29922}.why li.info{border-color:#58a6ff}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}
+td,th{padding:6px 9px;text-align:left;border-bottom:1px solid #222b36;vertical-align:top;font-size:13px}th{color:#8b98a5;font-weight:600;white-space:nowrap}
+.note{color:#8b98a5;font-size:12px}ul.plain{padding-left:18px;margin:0}
+.chart{width:100%;height:auto;background:#161b22;border-radius:8px;margin:8px 0}.chart text{fill:#8b98a5;font-size:9px}
+.bp{fill:#58a6ff}.bc{fill:#3fb950}.bb{fill:#bc8cff}.lim{stroke:#f85149;stroke-dasharray:4 3;stroke-width:1}.chart .limt{fill:#f85149}
+.dot{display:inline-block;width:9px;height:9px;border-radius:2px;margin:0 3px 0 8px}.bpd{background:#58a6ff}.bcd{background:#3fb950}
+.filters{display:flex;gap:6px;margin:0 0 8px}.filters button{background:#161b22;color:#b6c2cf;border:1px solid #2a3441;border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+.filters button.on{background:#1f6feb;border-color:#1f6feb;color:#fff}
+ul.log{list-style:none;padding:0;margin:0;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+ul.log li{padding:3px 0;border-bottom:1px solid #1b222b;word-break:break-word}.ts{color:#6e7a88}
+.js .tab{display:none}.js .tab.on{display:block}
+.live{margin-left:auto;font-size:12px;color:#8b98a5}
+"""
+
+JS = """
+(function(){
+var d=document;d.documentElement.className+=' js';
+var tabs=[].slice.call(d.querySelectorAll('.tab')),btns=[].slice.call(d.querySelectorAll('nav button'));
+function show(id){var ok=false;tabs.forEach(function(t){var on=t.id===id;ok=ok||on;t.className='tab'+(on?' on':'')});
+ if(!ok){id=tabs[0].id;tabs[0].className='tab on'}
+ btns.forEach(function(b){b.className=b.getAttribute('data-t')===id?'on':''});try{history.replaceState(null,'','#'+id)}catch(e){}}
+btns.forEach(function(b){b.addEventListener('click',function(){show(b.getAttribute('data-t'))})});
+show((location.hash||'').slice(1));
+var fb=[].slice.call(d.querySelectorAll('.filters button'));
+fb.forEach(function(b){b.addEventListener('click',function(){var f=b.getAttribute('data-f');
+ fb.forEach(function(x){x.className=x===b?'on':''});
+ [].slice.call(d.querySelectorAll('#jr li')).forEach(function(li){li.style.display=(f==='all'||li.getAttribute('data-k')===f)?'':'none'})})});
+var cb=d.getElementById('auto'),ls=null;try{ls=window.sessionStorage}catch(e){}
+if(cb){cb.checked=!(ls&&ls.getItem('dm_auto')==='off');
+ cb.addEventListener('change',function(){try{ls&&ls.setItem('dm_auto',cb.checked?'on':'off')}catch(e){}});
+ setInterval(function(){if(cb.checked&&!d.hidden){location.reload()}},60000)}
+})();
+"""
+
+
+def render(ctx, nonce=""):
+    """ctx : dict préparé par build_ctx(). Tout le texte affiché passe par html.escape."""
+    now = ctx["now"]
+    up = now - STARTED
+    nav = "".join(f"<button data-t='{tid}'>{e(label)}</button>" for tid, label, _ in TABS)
+    sections = []
+    for tid, label, fn in TABS:
+        try:
+            body = fn(ctx)
+        except Exception as exc:                   # noqa: BLE001 : un onglet qui casse ne casse pas la page
+            logger.warning("Tableau : onglet %s en erreur (%s)", tid, type(exc).__name__)
+            body = "<p class='note'>Cet onglet n'a pas pu être construit (voir les logs).</p>"
+        sections.append(f"<section class='tab' id='{tid}'><h2 style='display:none'>{e(label)}</h2>{body}</section>")
+    stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%d/%m/%Y %H:%M:%S")
     return ("<!doctype html><html lang='fr'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<meta name='robots' content='noindex,nofollow'><title>Tableau de bord</title><style>"
-            "body{font:15px system-ui,sans-serif;margin:0;padding:16px;background:#0f1216;color:#e6e6e6}"
-            "section{background:#181d24;border-radius:10px;padding:12px 16px;margin:0 0 14px;max-width:900px}"
-            "h1{font-size:20px}h2{font-size:15px;margin:0 0 8px;color:#9fb3c8}table{border-collapse:collapse;width:100%}"
-            "td,th{padding:4px 8px;text-align:left;border-bottom:1px solid #26303b;vertical-align:top}"
-            ".green{color:#5fd38a}.orange{color:#f0b24a}.red{color:#ff6b6b}.grey{color:#8a97a5}.note{color:#8a97a5;font-size:12px}"
-            ".log{padding-left:16px;font:12px ui-monospace,monospace}</style></head><body><h1>Tableau de bord</h1>"
-            + "".join(rows) + "</body></html>")
+            "<meta name='robots' content='noindex,nofollow'><title>Tableau de bord</title><style>" + CSS + "</style></head><body>"
+            f"<header><h1>{e(ctx['agent'])}</h1><span class='meta'>version {e(ctx['version'])} · tableau {VERSION} · en ligne depuis {up / 3600:.1f} h · {e(stamp)} UTC</span>"
+            "<label class='live'><input type='checkbox' id='auto' checked> actualisation auto (60 s)</label></header>"
+            f"<nav>{nav}</nav><main>{''.join(sections)}</main><script nonce='{nonce}'>{JS}</script></body></html>")
 
 
 LOGIN_PAGE = ("<!doctype html><html lang='fr'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -332,11 +751,41 @@ LOGIN_PAGE = ("<!doctype html><html lang='fr'><head><meta charset='utf-8'><meta 
               "<button>Entrer</button></form></body></html>")
 
 
-def install(app, meta, agent_name, version, scrub, snapshot_extra=None):
+def build_ctx(meta, agent_name, version, extra, conv_rows):
+    now = time.time()
+    with LOCK:
+        providers = {k: dict(v) for k, v in (meta.get("providers") or {}).items() if isinstance(v, dict)}
+        published = dict(meta.get("published")) if isinstance(meta.get("published"), dict) else {}
+        hist = _hist(meta)
+        hist = {"days": {k: dict(v) for k, v in hist["days"].items() if isinstance(v, dict)},
+                "llm": {k: dict(v) for k, v in hist["llm"].items() if isinstance(v, dict)}, "ev": list(hist["ev"])}
+    extra = extra if isinstance(extra, dict) else {}
+    default_limits = {"posts_day": 20, "posts_hour": 2, "post_window_max": 5, "comments_day": 50, "comments_hour": 4}
+    limits = {**default_limits, **(extra.get("limits") if isinstance(extra.get("limits"), dict) else {})}
+    blockers = list(extra.get("blockers") or [])
+    if STATS.get("candidates") == 0:
+        blockers.append({"l": "info", "t": "Au dernier cycle, aucune réponse possible n'a été trouvée (rien à qui répondre)."})
+    conv = None
+    if callable(conv_rows):
+        try:
+            conv = conv_rows()
+        except Exception:                          # noqa: BLE001
+            conv = []
+    return {"now": now, "agent": agent_name, "version": version, "providers": providers, "published": published, "hist": hist,
+            "counter": extra.get("counter") or {}, "limits": limits, "windows": extra.get("windows") or {"in_active": False, "in_post": False, "next_start": 0},
+            "post_in_window": int(_num(extra.get("post_in_window"))), "blockers": blockers, "budgets": extra.get("budgets") or {},
+            "model_cooldowns": extra.get("model_cooldowns") or {}, "cohere": extra.get("cohere") or {}, "threads": extra.get("threads") or [],
+            "memory": extra.get("memory") or {}, "ops": extra.get("ops") or {}, "backup_cfg": extra.get("backup_cfg") or {},
+            "conv": conv, "conv_state": extra.get("conv_state") or {}, "bandwidth": METER.snapshot(),
+            "journal": list(RING.journal) if RING else []}
+
+
+def install(app, meta, agent_name, version, scrub, snapshot_extra=None, conv_rows=None):
     """Branche tout. À appeler une fois, après la création de `app` et de META. Ne lève jamais."""
     global RING
     try:
         METER.attach_meta(meta)
+        _hist(meta)
         install_hooks()
         RING = LogRing(scrub)
         logging.getLogger().addHandler(RING)
@@ -352,14 +801,26 @@ def install(app, meta, agent_name, version, scrub, snapshot_extra=None):
                 pass
             return response
 
-        def headers(response):
+        def headers(response, nonce=""):
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["Content-Security-Policy"] = (
+                f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
             return response
 
         def not_found():
             return Response("Not Found", status=404, mimetype="text/plain")
+
+        cache = {"at": 0.0, "rows": None}
+
+        def cached_conv():
+            if not callable(conv_rows):
+                return None
+            if cache["rows"] is None or time.time() - cache["at"] > 90:
+                cache["rows"], cache["at"] = conv_rows(), time.time()
+            return cache["rows"]
 
         @app.route("/tableau", methods=["GET", "POST"])
         def _dashboard():
@@ -384,13 +845,10 @@ def install(app, meta, agent_name, version, scrub, snapshot_extra=None):
                     _fail(ip)
                     return not_found()
                 return headers(Response(LOGIN_PAGE, mimetype="text/html"))   # formulaire : ne révèle rien du contenu
-            with LOCK:
-                providers = {k: dict(v) for k, v in (meta.get("providers") or {}).items() if isinstance(v, dict)}
-                published = dict(meta.get("published")) if isinstance(meta.get("published"), dict) else {}
             extra = snapshot_extra() if callable(snapshot_extra) else {}
-            ctx = {"now": time.time(), "agent": agent_name, "version": version, "providers": providers, "published": published,
-                   "bandwidth": METER.snapshot(), "parked": extra.get("parked", 0), "unverified": extra.get("unverified", 0)}
-            return headers(Response(render(ctx), mimetype="text/html"))
+            nonce = secrets.token_urlsafe(16)
+            ctx = build_ctx(meta, agent_name, version, extra, cached_conv)
+            return headers(Response(render(ctx, nonce), mimetype="text/html"), nonce)
 
         logger.info("Tableau de bord : route /tableau %s ; compteur de bande passante actif",
                     "ACTIVE (jeton défini)" if len(os.getenv("DASHBOARD_TOKEN", "").strip()) >= 16 else "fermée (DASHBOARD_TOKEN absent ou trop court)")
