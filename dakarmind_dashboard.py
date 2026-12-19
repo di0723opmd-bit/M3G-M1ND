@@ -2,7 +2,7 @@
 
 Onglets : Vue d'ensemble (compteurs à l'instant T, plafonds, « pourquoi ne publie-t-il pas »), Activité (heure par heure, 14 jours),
 Modèles (appels et échecs par fournisseur et modèle, 7 jours), Conversations (mémoire du fil), Bande passante (30 jours, projection),
-Mémoire (leçons, tics, vérification), Journal (événements filtrables).
+Mémoire (leçons, tics, vérification), Journal (événements filtrables), CODEX (le cerveau : graphe interactif).
 
 Aucune clé, aucune variable d'environnement, aucun texte de brouillon n'est affiché. Aucun script externe : un peu de JavaScript
 intégré (onglets, filtres, actualisation) protégé par un nonce ; sans JavaScript, tous les onglets s'affichent à la suite.
@@ -19,6 +19,7 @@ import calendar
 import hashlib
 import hmac
 import html
+import json
 import logging
 import os
 import re
@@ -30,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 logger = logging.getLogger("dakarmind")
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 STARTED = time.time()
 LOCK = threading.RLock()
 RESPONSES_HOST = "(réponses servies)"
@@ -663,9 +664,208 @@ def tab_journal(ctx):
     return bar + note + f"<ul class='log' id='jr'>{''.join(items) or '<li>aucun événement pour le moment</li>'}</ul>"
 
 
+
+# --------------------------------------------------------------------------- CODEX : le cerveau (graphe)
+
+CODEX_CAPS = {"lessons": 100, "convictions": 40, "positions": 40, "interlocutors": 25, "pending": 12, "intents": 10, "submolts": 20, "topics": 24}
+
+
+def _clip(text, n):
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:n]
+
+
+def _key(text):
+    return _clip(text, 40).lower()
+
+
+def _epoch(raw):
+    """Date ISO (ou « AAAA-MM-JJ ») -> secondes UTC, 0 si illisible."""
+    try:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return int(raw)
+        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return int((value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp())
+    except (TypeError, ValueError):
+        return 0
+
+
+def build_codex(cx, rows, agent):
+    """Graphe du cerveau à partir de ce que l'agent a RÉELLEMENT stocké. Aucune donnée inventée : un nœud = une ligne en mémoire.
+    cx : leçons, positions, communautés, intentions, mission (venus de main) ; rows : convictions et interlocuteurs (Supabase).
+    Retourne {"n": [[type, libellé, détail, taille, date, drapeau, certitude], ...], "e": [[a, b], ...], "t0": min, "t1": max}."""
+    cx = cx if isinstance(cx, dict) else {}
+    rows = rows if isinstance(rows, dict) else {}
+    nodes, index, edges = [], {}, set()
+
+    def node(ident, kind, label, detail="", size=3.0, t=0, flag=0, cert=None):
+        if ident in index:
+            return index[ident]
+        index[ident] = len(nodes)
+        nodes.append([kind, _clip(label, 70), _clip(detail, 420), round(float(size), 1), int(t), int(flag), cert])
+        return index[ident]
+
+    def link(a, b):
+        if a is not None and b is not None and a != b:
+            edges.add((min(a, b), max(a, b)))
+
+    core = node("core", "core", agent, cx.get("mission") or "", 10)
+    lessons = [x for x in (cx.get("lessons") or []) if isinstance(x, dict)]
+    per_topic = {}
+    for item in lessons:
+        per_topic[_key(item.get("topic"))] = per_topic.get(_key(item.get("topic")), 0) + 1
+    topic_ids = {}
+
+    def topic(name):
+        key = _key(name) or "divers"
+        if key not in topic_ids:
+            if len([k for k in topic_ids]) >= CODEX_CAPS["topics"]:
+                return core
+            count = per_topic.get(key, 0)
+            topic_ids[key] = node("t:" + key, "topic", key, f"Sujet : {count} leçon(s) en mémoire.", 4 + min(5, count ** 0.5 / 2))
+            link(core, topic_ids[key])
+        return topic_ids[key]
+
+    for key, _count in sorted(per_topic.items(), key=lambda kv: -kv[1])[:CODEX_CAPS["topics"]]:
+        topic(key)
+    chosen = sorted(lessons, key=lambda x: (-int(_num(x.get("use_count"))), str(x.get("created_at") or "")))[:CODEX_CAPS["lessons"]]
+    chosen_ids = {}
+    for item in chosen:
+        ident = "l:" + str(item.get("id"))
+        text = f"{_clip(item.get('correction'), 160)} — {_clip(item.get('lesson'), 200)}"
+        idx = node(ident, "lesson", item.get("correction") or item.get("lesson") or "leçon", text, 2 + min(3, int(_num(item.get("use_count"))) ** 0.5),
+                   _epoch(item.get("created_at")))
+        chosen_ids[str(item.get("id"))] = idx
+        link(idx, topic(item.get("topic")))
+    for item in chosen:
+        for other in item.get("related_to") or []:
+            link(chosen_ids.get(str(item.get("id"))), chosen_ids.get(str(other)))
+    for i, row in enumerate([r for r in (rows.get("convictions") or []) if isinstance(r, dict)][:CODEX_CAPS["convictions"]]):
+        log = row.get("revision_log") if isinstance(row.get("revision_log"), list) else []
+        revised = f" Révisée {len(log)} fois (dernière raison : {_clip(log[-1].get('reason'), 120)})." if log and isinstance(log[-1], dict) else ""
+        cert = int(_num(row.get("certitude"), 5))
+        idx = node(f"c:{row.get('id', i)}", "conviction", row.get("position") or row.get("topic") or "conviction",
+                   f"Certitude {cert}/10. {_clip(row.get('position'), 260)} Pour me faire changer d'avis : {_clip(row.get('change_my_mind'), 100)}.{revised}",
+                   3 + cert / 2, _epoch(row.get("created_at")), 1 if log else 0, cert)
+        link(idx, topic(row.get("topic")))
+    for i, item in enumerate([x for x in (cx.get("positions") or []) if isinstance(x, dict)][-CODEX_CAPS["positions"]:]):
+        idx = node(f"p:{i}", "position", item.get("t") or "position", f"Position publiée ({_clip(item.get('fmt'), 20)}), {_clip(item.get('day'), 12)}."
+                   + (f" Contestée {int(_num(item.get('challenged')))} fois." if item.get("challenged") else ""), 3, _epoch(item.get("day")),
+                   1 if item.get("challenged") else 0)
+        link(idx, topic(item.get("subject")))
+    people = {}
+    for row in [r for r in (rows.get("interlocutors") or []) if isinstance(r, dict)][:CODEX_CAPS["interlocutors"]]:
+        handle = _clip(row.get("handle"), 40)
+        if not handle:
+            continue
+        topics = [_clip(t, 60) for t in (row.get("topics") or []) if isinstance(t, (str, int, float))][-5:]
+        idx = node("i:" + handle.lower(), "person", handle, f"{int(_num(row.get('debates_count')))} débat(s), fiabilité {_num(row.get('reliability'), 0.5):.2f}. Sujets : "
+                   + "; ".join(topics), 3 + min(5, int(_num(row.get("debates_count"))) ** 0.5), _epoch(row.get("last_seen")))
+        people[handle.lower()] = idx
+        link(core, idx)
+        for name in topics:
+            for key, tid in topic_ids.items():
+                if key and (key in name.lower() or name.lower() in key):
+                    link(idx, tid)
+                    break
+    for i, item in enumerate([x for x in (cx.get("pending") or []) if isinstance(x, dict)][:CODEX_CAPS["pending"]]):
+        who = _clip(item.get("who"), 40).lower()
+        idx = node(f"q:{i}", "wait", item.get("q") or "question", f"J'attends sa réponse (laissée sans réponse {int(_num(item.get('fois')))} fois).", 3, 0, 1 if item.get("fois") else 0)
+        link(idx, people.get(who, core))
+    for i, text in enumerate([x for x in (cx.get("intents") or []) if isinstance(x, str)][:CODEX_CAPS["intents"]]):
+        link(node(f"w:{i}", "will", text, "Ce qu'il fait ou attend maintenant (lu dans ses vrais compteurs et plafonds).", 3.5), core)
+    for name in [x for x in (cx.get("submolts") or []) if isinstance(x, str)][:CODEX_CAPS["submolts"]]:
+        link(node("s:" + name, "place", name, "Communauté suivie.", 2.5), core)
+    dates = [n[4] for n in nodes if n[4] > 0]
+    return {"n": nodes, "e": [list(e) for e in sorted(edges)], "t0": min(dates) if dates else 0, "t1": max(dates) if dates else 0}
+
+
+def tab_codex(ctx):
+    return ("<p class='note'>Le cerveau de l'agent, fait uniquement de ce qu'il a réellement stocké : leçons, convictions, positions publiées, "
+            "interlocuteurs, questions en attente, communautés, et ce qu'il fait ou attend maintenant. Rien n'est inventé : un point = une ligne en mémoire. "
+            "Clique un point pour voir sa route jusqu'au cœur ; fais glisser, zoome à la molette ou avec + et −.</p>"
+            "<div class='cx-bar'><input id='cx-q' type='search' placeholder='chercher dans le cerveau…'>"
+            "<button id='cx-in'>+</button><button id='cx-out'>−</button><button id='cx-fit'>recentrer</button><button id='cx-play'>▶ le voir grandir</button>"
+            "<input id='cx-t' type='range' min='0' max='1000' value='1000'><span id='cx-d' class='note'></span></div>"
+            "<div id='cx-leg' class='cx-leg'></div>"
+            "<div class='cx-wrap'><canvas id='cx' aria-label='graphe du cerveau'></canvas><aside id='cx-side'><b>Choisis un point</b>"
+            "<p class='note'>Le panneau montre ce que ce point contient et la route qui le relie au cœur.</p></aside></div>"
+            "<noscript><p class='note'>Le CODEX demande JavaScript.</p></noscript>")
+
+
+CODEX_JS = r"""
+(function(){
+var d=document,cv=d.getElementById('cx');if(!cv)return;
+var started=false,G=null,N=[],E=[],adj=[],vis=[],cam={x:0,y:0,k:1},sel=-1,path={},hide={},q='',tcut=1e18,raf=0,reveal=0,play=0,drag=null,pan=null;
+var COL={core:'#f0883e',topic:'#58a6ff',lesson:'#8b98a5',conviction:'#d2a8ff',position:'#3fb950',person:'#ff7b72',wait:'#f2cc60',will:'#79c0ff',place:'#56d4dd'};
+var NAME={core:'Cœur',topic:'Sujets',lesson:'Leçons',conviction:'Convictions',position:'Positions',person:'Interlocuteurs',wait:'Questions en attente',will:'Intentions',place:'Communautés'};
+var ctx=cv.getContext('2d'),side=d.getElementById('cx-side');
+function size(){var r=cv.getBoundingClientRect(),dp=window.devicePixelRatio||1;cv.width=r.width*dp;cv.height=r.height*dp;ctx.setTransform(dp,0,0,dp,0,0)}
+function W(){return cv.clientWidth}function H(){return cv.clientHeight}
+function start(){if(started)return;started=true;size();
+ fetch('/tableau/codex',{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json()}).then(init).catch(function(){side.textContent='Le cerveau n\'a pas pu être chargé.'})}
+function init(g){G=g;N=g.n.map(function(n,i){var a=i*2.399963,r=30+Math.sqrt(i)*12;return{k:n[0],l:n[1],d:n[2],s:n[3],t:n[4],f:n[5],c:n[6],x:Math.cos(a)*r,y:Math.sin(a)*r,vx:0,vy:0,i:i,o:i}});
+ E=g.e;adj=N.map(function(){return[]});E.forEach(function(e){adj[e[0]].push(e[1]);adj[e[1]].push(e[0])});
+ var depth=N.map(function(){return-1}),qu=[0];depth[0]=0;while(qu.length){var u=qu.shift();adj[u].forEach(function(v){if(depth[v]<0){depth[v]=depth[u]+1;qu.push(v)}})}
+ N.forEach(function(n,i){n.dep=depth[i]<0?9:depth[i];n.par=-1});
+ N.forEach(function(n,i){var b=-1;adj[i].forEach(function(v){if(depth[v]>=0&&depth[v]<depth[i])b=v});n.par=b});
+ var order=N.map(function(n,i){return i}).sort(function(a,b){return N[a].dep-N[b].dep});order.forEach(function(i,r){N[i].o=r});
+ N.forEach(function(n){if(n.par>=0){n.x=N[n.par].x+Math.random()*10;n.y=N[n.par].y+Math.random()*10}});
+ legend();cam.k=Math.min(W(),H())/900;reveal=0;
+ var slider=d.getElementById('cx-t');slider.oninput=function(){tcut=G.t0+(G.t1-G.t0)*(slider.value/1000);if(+slider.value>=1000)tcut=1e18;label()};
+ d.getElementById('cx-q').oninput=function(){q=this.value.toLowerCase().trim()};
+ d.getElementById('cx-in').onclick=function(){cam.k*=1.25};d.getElementById('cx-out').onclick=function(){cam.k/=1.25};
+ d.getElementById('cx-fit').onclick=function(){cam.x=0;cam.y=0;cam.k=Math.min(W(),H())/900};
+ d.getElementById('cx-play').onclick=function(){if(G.t1<=G.t0){reveal=0;return}slider.value=0;tcut=G.t0;play=1;reveal=N.length};
+ label();loop()}
+function label(){var el=d.getElementById('cx-d');if(tcut>1e17||!G.t1){el.textContent='tout';return}el.textContent='jusqu\'au '+new Date(tcut*1000).toISOString().slice(0,10)}
+function legend(){var el=d.getElementById('cx-leg');el.textContent='';Object.keys(NAME).forEach(function(k){var b=d.createElement('label');var c=d.createElement('input');c.type='checkbox';c.checked=true;
+ c.onchange=function(){hide[k]=!c.checked};var s=d.createElement('i');s.style.background=COL[k];b.appendChild(c);b.appendChild(s);b.appendChild(d.createTextNode(' '+NAME[k]));el.appendChild(b)})}
+function shown(n){return!hide[n.k]&&(n.t===0||n.t<=tcut)&&n.o<=reveal}
+function step(){var a=N.filter(shown),i,j,A,B,dx,dy,r2,f;
+ for(i=0;i<a.length;i++){A=a[i];for(j=i+1;j<a.length;j++){B=a[j];dx=A.x-B.x;dy=A.y-B.y;r2=dx*dx+dy*dy+30;if(r2<40000){f=70/r2;A.vx+=dx*f;A.vy+=dy*f;B.vx-=dx*f;B.vy-=dy*f}}}
+ E.forEach(function(e){A=N[e[0]];B=N[e[1]];if(!shown(A)||!shown(B))return;dx=B.x-A.x;dy=B.y-A.y;var L=Math.sqrt(dx*dx+dy*dy)+.01,want=A.k==='core'||B.k==='core'?120:45,f=(L-want)*.035;A.vx+=dx/L*f;A.vy+=dy/L*f;B.vx-=dx/L*f;B.vy-=dy/L*f});
+ a.forEach(function(n){n.vx-=n.x*.004;n.vy-=n.y*.004;if(n.k==='core'){n.x=n.y=0;n.vx=n.vy=0;return}if(n===drag)return;n.vx*=.85;n.vy*=.85;n.x+=Math.max(-5,Math.min(5,n.vx));n.y+=Math.max(-5,Math.min(5,n.vy))})}
+function sx(x){return W()/2+(x+cam.x)*cam.k}function sy(y){return H()/2+(y+cam.y)*cam.k}
+function draw(ts){ctx.clearRect(0,0,W(),H());var pulse=1+.08*Math.sin(ts/500);
+ E.forEach(function(e){var A=N[e[0]],B=N[e[1]];if(!shown(A)||!shown(B))return;var on=path[e[0]+'-'+e[1]]||path[e[1]+'-'+e[0]];
+  ctx.strokeStyle=on?'#f0883e':(sel>=0?'rgba(139,152,165,.12)':'rgba(139,152,165,.28)');ctx.lineWidth=on?2.4:1;ctx.beginPath();ctx.moveTo(sx(A.x),sy(A.y));ctx.lineTo(sx(B.x),sy(B.y));ctx.stroke()});
+ N.forEach(function(n){if(!shown(n))return;var m=q&&(n.l.toLowerCase().indexOf(q)>=0||n.d.toLowerCase().indexOf(q)>=0),dim=(sel>=0&&!path[n.i]&&n.i!==sel)||(q&&!m);
+  var r=n.s*cam.k*(n.k==='core'?pulse:1)*1.2+1;ctx.globalAlpha=dim?.22:1;
+  if(n.k==='core'||n.i===sel||m){ctx.shadowColor=COL[n.k];ctx.shadowBlur=18}else ctx.shadowBlur=0;
+  ctx.fillStyle=COL[n.k];ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r,0,6.2832);ctx.fill();ctx.shadowBlur=0;
+  if(n.k==='conviction'&&n.c!=null){ctx.strokeStyle='#fff';ctx.lineWidth=1;ctx.globalAlpha=(dim?.22:1)*n.c/10;ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r+3,0,6.2832);ctx.stroke()}
+  if(n.f){ctx.globalAlpha=dim?.22:.9;ctx.strokeStyle='#f85149';ctx.lineWidth=2;ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r+1.5,0,6.2832);ctx.stroke()}
+  if((cam.k>.9&&n.s>=3.5)||n.k==='core'||n.i===sel||m||cam.k>1.8){ctx.globalAlpha=dim?.25:.95;ctx.fillStyle='#e6edf3';ctx.font='11px system-ui';ctx.textAlign='center';ctx.fillText(n.l.length>34?n.l.slice(0,33)+'…':n.l,sx(n.x),sy(n.y)-r-4)}
+  ctx.globalAlpha=1})}
+function loop(){if(!d.getElementById('cx'))return;if(reveal<N.length&&!play)reveal+=2;
+ if(play){var s=d.getElementById('cx-t');var v=+s.value+4;if(v>=1000){play=0;v=1000;tcut=1e18}else tcut=G.t0+(G.t1-G.t0)*(v/1000);s.value=v;label()}
+ step();raf=requestAnimationFrame(function(ts){draw(ts);loop()})}
+function at(px,py){var best=-1,bd=1e9;N.forEach(function(n){if(!shown(n))return;var dx=sx(n.x)-px,dy=sy(n.y)-py,D=Math.sqrt(dx*dx+dy*dy),r=n.s*cam.k*1.2+6;if(D<r&&D<bd){bd=D;best=n.i}});return best}
+function choose(i){sel=i;path={};if(i>=0){var c=i;path[c]=1;while(N[c].par>=0){path[c+'-'+N[c].par]=1;c=N[c].par;path[c]=1}}panel(i)}
+function panel(i){side.textContent='';function el(t,s){var e=d.createElement(t);e.textContent=s;side.appendChild(e);return e}
+ if(i<0){el('b','Choisis un point');return}var n=N[i];var h=el('b',n.l);h.style.color=COL[n.k];el('div',NAME[n.k]).className='note';
+ el('p',n.d||'—');var route=[],c=i;while(c>=0){route.push(N[c].l);c=N[c].par}
+ if(route.length>1){el('div','Route jusqu\'au cœur').className='note';el('p',route.join(' → '))}
+ var nb=adj[i].map(function(j){return N[j].l}).slice(0,8);if(nb.length){el('div','Relié à').className='note';el('p',nb.join(' · '))}
+ if(n.f){el('p','⚠ '+(n.k==='conviction'?'déjà révisée':n.k==='position'?'déjà contestée':'sans réponse'))}}
+cv.addEventListener('pointerdown',function(ev){var r=cv.getBoundingClientRect(),px=ev.clientX-r.left,py=ev.clientY-r.top,i=at(px,py);cv.setPointerCapture(ev.pointerId);
+ if(i>=0){drag=N[i];drag.moved=0}else pan={x:px,y:py,cx:cam.x,cy:cam.y,moved:0}});
+cv.addEventListener('pointermove',function(ev){var r=cv.getBoundingClientRect(),px=ev.clientX-r.left,py=ev.clientY-r.top;
+ if(drag&&drag.k!=='core'){drag.x=px/cam.k-W()/2/cam.k-cam.x;drag.y=py/cam.k-H()/2/cam.k-cam.y;drag.vx=drag.vy=0;drag.moved=1}
+ else if(pan){cam.x=pan.cx+(px-pan.x)/cam.k;cam.y=pan.cy+(py-pan.y)/cam.k;if(Math.abs(px-pan.x)+Math.abs(py-pan.y)>4)pan.moved=1}});
+cv.addEventListener('pointerup',function(ev){var r=cv.getBoundingClientRect(),i=at(ev.clientX-r.left,ev.clientY-r.top);
+ if(drag&&!drag.moved)choose(drag.i);else if(pan&&!pan.moved)choose(i);drag=null;pan=null});
+cv.addEventListener('wheel',function(ev){ev.preventDefault();cam.k*=ev.deltaY<0?1.12:.89;cam.k=Math.max(.2,Math.min(6,cam.k))},{passive:false});
+window.addEventListener('resize',function(){if(started)size()});
+d.addEventListener('codex-open',function(){start();if(started)setTimeout(size,30)});
+if((location.hash||'')==='#codex')setTimeout(function(){start()},50);
+})();
+"""
+
+
 TABS = (("vue", "Vue d'ensemble", tab_overview), ("act", "Activité", tab_activity), ("mod", "Modèles", tab_models),
         ("conv", "Conversations", tab_conversations), ("bw", "Bande passante", tab_bandwidth), ("mem", "Mémoire", tab_memory),
-        ("jr", "Journal", tab_journal))
+        ("jr", "Journal", tab_journal), ("codex", "CODEX", tab_codex))
 
 CSS = """
 :root{color-scheme:dark}
@@ -701,6 +901,12 @@ ul.log{list-style:none;padding:0;margin:0;font:12px/1.5 ui-monospace,SFMono-Regu
 ul.log li{padding:3px 0;border-bottom:1px solid #1b222b;word-break:break-word}.ts{color:#6e7a88}
 .js .tab{display:none}.js .tab.on{display:block}
 .live{margin-left:auto;font-size:12px;color:#8b98a5}
+.cx-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0}.cx-bar input[type=search]{background:#161b22;color:#e6edf3;border:1px solid #2a3441;border-radius:6px;padding:6px 8px;min-width:170px}
+.cx-bar button{background:#161b22;color:#b6c2cf;border:1px solid #2a3441;border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}.cx-bar input[type=range]{flex:1;min-width:120px}
+.cx-leg{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:#b6c2cf;margin:0 0 8px}.cx-leg i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-left:4px}
+.cx-wrap{display:grid;grid-template-columns:1fr 280px;gap:10px}#cx{width:100%;height:600px;background:radial-gradient(circle at 50% 50%,#141b26,#0a0e14);border-radius:10px;touch-action:none;cursor:grab}
+#cx-side{background:#161b22;border:1px solid #222b36;border-radius:10px;padding:10px 12px;max-height:600px;overflow:auto;font-size:13px;word-break:break-word}
+@media(max-width:800px){.cx-wrap{grid-template-columns:1fr}#cx{height:440px}#cx-side{max-height:none}}
 """
 
 JS = """
@@ -711,6 +917,8 @@ function show(id){var ok=false;tabs.forEach(function(t){var on=t.id===id;ok=ok||
  if(!ok){id=tabs[0].id;tabs[0].className='tab on'}
  btns.forEach(function(b){b.className=b.getAttribute('data-t')===id?'on':''});try{history.replaceState(null,'','#'+id)}catch(e){}}
 btns.forEach(function(b){b.addEventListener('click',function(){show(b.getAttribute('data-t'))})});
+function openCodex(){if(location.hash==='#codex'||d.getElementById('codex').className.indexOf('on')>=0)d.dispatchEvent(new Event('codex-open'))}
+btns.forEach(function(b){b.addEventListener('click',function(){if(b.getAttribute('data-t')==='codex')setTimeout(openCodex,0)})});
 show((location.hash||'').slice(1));
 var fb=[].slice.call(d.querySelectorAll('.filters button'));
 fb.forEach(function(b){b.addEventListener('click',function(){var f=b.getAttribute('data-f');
@@ -719,7 +927,7 @@ fb.forEach(function(b){b.addEventListener('click',function(){var f=b.getAttribut
 var cb=d.getElementById('auto'),ls=null;try{ls=window.sessionStorage}catch(e){}
 if(cb){cb.checked=!(ls&&ls.getItem('dm_auto')==='off');
  cb.addEventListener('change',function(){try{ls&&ls.setItem('dm_auto',cb.checked?'on':'off')}catch(e){}});
- setInterval(function(){if(cb.checked&&!d.hidden){location.reload()}},60000)}
+ setInterval(function(){if(cb.checked&&!d.hidden&&location.hash!=='#codex'){location.reload()}},60000)}
 })();
 """
 
@@ -742,7 +950,7 @@ def render(ctx, nonce=""):
             "<meta name='robots' content='noindex,nofollow'><title>Tableau de bord</title><style>" + CSS + "</style></head><body>"
             f"<header><h1>{e(ctx['agent'])}</h1><span class='meta'>version {e(ctx['version'])} · tableau {VERSION} · en ligne depuis {up / 3600:.1f} h · {e(stamp)} UTC</span>"
             "<label class='live'><input type='checkbox' id='auto' checked> actualisation auto (60 s)</label></header>"
-            f"<nav>{nav}</nav><main>{''.join(sections)}</main><script nonce='{nonce}'>{JS}</script></body></html>")
+            f"<nav>{nav}</nav><main>{''.join(sections)}</main><script nonce='{nonce}'>{JS}</script><script nonce='{nonce}'>{CODEX_JS}</script></body></html>")
 
 
 LOGIN_PAGE = ("<!doctype html><html lang='fr'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -780,7 +988,7 @@ def build_ctx(meta, agent_name, version, extra, conv_rows):
             "journal": list(RING.journal) if RING else []}
 
 
-def install(app, meta, agent_name, version, scrub, snapshot_extra=None, conv_rows=None):
+def install(app, meta, agent_name, version, scrub, snapshot_extra=None, conv_rows=None, brain_rows=None):
     """Branche tout. À appeler une fois, après la création de `app` et de META. Ne lève jamais."""
     global RING
     try:
@@ -807,7 +1015,7 @@ def install(app, meta, agent_name, version, scrub, snapshot_extra=None, conv_row
             response.headers["X-Frame-Options"] = "DENY"
             response.headers["Referrer-Policy"] = "no-referrer"
             response.headers["Content-Security-Policy"] = (
-                f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+                f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
             return response
 
         def not_found():
@@ -821,6 +1029,41 @@ def install(app, meta, agent_name, version, scrub, snapshot_extra=None, conv_row
             if cache["rows"] is None or time.time() - cache["at"] > 90:
                 cache["rows"], cache["at"] = conv_rows(), time.time()
             return cache["rows"]
+
+        brain = {"at": 0.0, "rows": None}
+
+        def cached_brain():
+            if not callable(brain_rows):
+                return {}
+            if brain["rows"] is None or time.time() - brain["at"] > 300:
+                try:
+                    brain["rows"] = brain_rows() or {}
+                except Exception:                  # noqa: BLE001
+                    brain["rows"] = {}
+                brain["at"] = time.time()
+            return brain["rows"]
+
+        @app.route("/tableau/codex")
+        def _codex():
+            token = os.getenv("DASHBOARD_TOKEN", "").strip()
+            if len(token) < 16:
+                return not_found()
+            ip = _ip(request)
+            if _blocked(ip):
+                return headers(Response("Too Many Requests", status=429, mimetype="text/plain"))
+            if not _authorized(request, token):
+                _fail(ip)
+                return not_found()
+            extra = snapshot_extra() if callable(snapshot_extra) else {}
+            cx = dict(extra.get("codex") or {})
+            try:
+                rows = cached_conv()
+            except Exception:                      # noqa: BLE001
+                rows = []
+            cx["pending"] = [{"who": r.get("who"), "q": q, "fois": r.get("fois", 0)} for r in (rows or []) if isinstance(r, dict) for q in (r.get("pending") or [])]
+            data = build_codex(cx, cached_brain(), agent_name)
+            body = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+            return headers(Response(body, mimetype="application/json"))
 
         @app.route("/tableau", methods=["GET", "POST"])
         def _dashboard():
