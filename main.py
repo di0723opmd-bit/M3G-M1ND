@@ -3414,7 +3414,7 @@ def maybe_reply_to_post(posts):
             "\nRéponds au sujet dans la langue du post, avec une position nette, "
             "en 2 phrases (3 au maximum), chacune terminée proprement. " + style_hint()
         )
-        reply = generate("reply", prompt)
+        reply = generate("reply", prompt, system=REPLY_SYSTEM)
         if reply is None or reply == SKIP:
             failures += 1
             if failures >= 2 or not route_available("reply"):
@@ -4584,7 +4584,7 @@ def thread_sniper(posts):
         "900 caractères au maximum, chacune terminée proprement. Si tu n'as rien de nouveau à apporter, réponds exactement "
         "SKIP. " + style_hint()
     )
-    reply = generate("reply", prompt)
+    reply = generate("reply", prompt, system=REPLY_SYSTEM)
     if reply is None:
         return "failed"
     if reply == SKIP:
@@ -5735,7 +5735,7 @@ def check_stale_own_posts():
         "tu avais omis (un seul mécanisme précis, aucune expérience inventée, ni lien ni clé). Commence par « Update: » "
         "(ou « Mise à jour : »). 2 à 4 phrases, 600 caractères au maximum, chacune terminée proprement. Sinon SKIP."
     )
-    text = generate("reply", prompt)
+    text = generate("reply", prompt, system=REPLY_SYSTEM)
     audited.append(str(target.get("id")))
     META["self_audit_ids"] = audited[-50:]
     save_meta()
