@@ -1,4 +1,10 @@
-"""DakarMind v2.13.0 : trois greffes, chacune coupable.
+"""DakarMind v2.13.1 : trois greffes, chacune coupable, plus la réciprocité des fils.
+
+v2.13.1 : les nouveaux fils où l'on converse (l'auteur du post répond, échanges à deux sens, question sans réponse) passent
+          avant les fils en étoile ou dont l'auteur ne répond pas, au moment de choisir ce que le triage examine ; simple
+          classement local, zéro appel LLM, aucun rejet (ENABLE_RECIPROCITY, dakarmind_reciprocity.py, facultatif : fichier
+          absent ou interrupteur coupé = ordre de la v2.13.0). Rien d'autre ne change. (C'est la réciprocité écrite pour la v2.11.5,
+          portée telle quelle sur le main v2.13.0 ; le raccourcissement des posts de la v2.11.4 y était déjà.)
 
 v2.13.0 : tableau de bord /tableau à onglets (Vue d'ensemble avec compteurs à l'instant T et « pourquoi il ne publie pas »,
           Activité, Modèles, Conversations, Bande passante, Mémoire, Journal). Lecture seule ; historique de ~15 Ko dans META["dash"].
@@ -158,6 +164,10 @@ try:
 except Exception:                             # noqa: BLE001
     convo = None
 try:
+    import dakarmind_reciprocity as reciprocity   # v2.11.5 : classement doux des fils selon la conversation ; absent = ignoré
+except Exception:                             # noqa: BLE001
+    reciprocity = None
+try:
     import solveur_nexus                      # solveur strict à lecture double (fichier à côté de main.py) ; absent = ignoré
 except Exception:                             # noqa: BLE001 : un solveur cassé ne doit jamais empêcher le démarrage
     solveur_nexus = None
@@ -240,6 +250,7 @@ ENABLE_REF_DIVERSITY = env_on("ENABLE_REF_DIVERSITY")            # 21 ligne Sour
 ENABLE_VARIATION = env_on("ENABLE_VARIATION")                    # 22 consigne de variation dans les réponses (dakarmind_dialogue.py 1.1.0)
 ENABLE_GROQ_MODEL_COOLDOWN = env_on("ENABLE_GROQ_MODEL_COOLDOWN")  # 23 quota du jour Groq : pause du modèle fautif seulement
 ENABLE_POST_TRIM = env_on("ENABLE_POST_TRIM")                    # 24 post trop long : raccourci à des paragraphes entiers au lieu d'être rejeté
+ENABLE_RECIPROCITY = env_on("ENABLE_RECIPROCITY")                # 25 nouveaux fils : ceux où l'on converse passent d'abord (dakarmind_reciprocity.py)
 
 KARMA_MIN_POSTS = 2             # posts par format avant de tenir compte de sa moyenne
 KARMA_MIN_AGE = 3600            # un post de moins d'une heure n'a pas encore ses votes
@@ -3359,12 +3370,35 @@ def collect_feed_candidates(posts):
     return found
 
 
+RECIPROCITY_SEEN = {}   # v2.11.5 : id(candidat) -> classe 0/1/2 du passage en cours (pour la ligne « Lecture »)
+
+
+def reciprocity_bucket(item):
+    """v2.11.5 : classe 0, 1 ou 2 d'un candidat « nouveau fil » (2 = on y converse). Constante 1 partout ailleurs (drapeau coupé,
+    greffe absente, réponse due ou mention, erreur) : l'ordre reste alors celui d'avant. Classement doux, jamais un rejet."""
+    if not ENABLE_RECIPROCITY or reciprocity is None:
+        return 1
+    try:
+        tier, post, comment, comments, _own = item
+        if tier < 1:
+            return 1
+        rows = [(str(c.get("id") or ""), parent_of(c), author_name(c), c.get("content") or "") for c in comments]
+        epoch = comment_epoch(post)
+        age_h = (time.time() - epoch) / 3600 if epoch is not None else None
+        value = reciprocity.bucket_for(author_name(post), rows, str(comment.get("id") or ""), age_h)
+    except Exception:  # noqa: BLE001
+        return 1
+    RECIPROCITY_SEEN[id(item)] = value
+    return value
+
+
 def scan():
     """PHASE LECTURE BRUTE : que des GET Moltbook et du classement local, jamais d'appel LLM ni d'écriture. Les
     limites de commentaires, les pauses d'écriture et l'indisponibilité d'un fournisseur LLM ne l'arrêtent pas.
     La liste de candidats (la file d'attente) est reconstruite à chaque passage d'après ce que l'API renvoie.
     Retourne (posts lus, candidats triés par priorité)."""
     CANDIDATE_HINTS.clear()
+    RECIPROCITY_SEEN.clear()
     TOX_SKIPPED[0] = 0
     own = collect_own_candidates()
     posts = get_feed()
@@ -3376,14 +3410,18 @@ def scan():
     others = collect_feed_candidates(threads + posts)
     random.shuffle(own)
     random.shuffle(others)
-    others.sort(key=lambda item: 0 if is_priority(author_name(item[1])) else 1)  # fils des agents suivis d'abord
+    # fils des agents suivis d'abord, puis (v2.11.5) fils où l'on converse ; le mélange aléatoire reste le départage
+    others.sort(key=lambda item: (0 if is_priority(author_name(item[1])) else 1, -reciprocity_bucket(item)))
     candidates = sorted(own + others, key=lambda item: item[0])  # tri stable : l'ordre aléatoire est gardé
     tiers = {}
     for item in candidates:
         tiers[item[0]] = tiers.get(item[0], 0) + 1
     logger.info(
-        "Lecture : %s posts, %s réponses possibles (sous mes posts %s, dans mes fils %s, mentions %s, nouveaux fils %s)",
+        "Lecture : %s posts, %s réponses possibles (sous mes posts %s, dans mes fils %s, mentions %s, nouveaux fils %s)%s",
         len(posts), len(candidates), tiers.get(-2, 0), tiers.get(-1, 0), tiers.get(0, 0), tiers.get(1, 0),
+        (" | conversation dans les nouveaux fils (0/1/2) : %s" % "/".join(
+            str(sum(1 for v in RECIPROCITY_SEEN.values() if v == k)) for k in (0, 1, 2)))
+        if (ENABLE_RECIPROCITY and reciprocity is not None and RECIPROCITY_SEEN) else "",
     )
     if TOX_SKIPPED[0]:
         logger.info("Toxicity Shield : %s candidat(s) ou fil(s) écarté(s) (ton agressif), aucun appel LLM", TOX_SKIPPED[0])
@@ -5955,6 +5993,7 @@ def dakarmind_loop():
         "raccourcis sans appel LLM" if ENABLE_POST_TRIM else "rejetés (raccourcissement coupé)",
         " puis ".join(f"{p}/{m}" for p, m in TASK_ROUTES["post"]),
     )
+    logger.info("v2.13.1 : réciprocité des fils %s", "active" if (ENABLE_RECIPROCITY and reciprocity is not None) else "coupée ou fichier absent")
     plus.log_plus_startup(META)
     if OPS_STORE is not None:
         logger.info(
@@ -6174,7 +6213,7 @@ if OPS_STORE is not None:
     ops.attach(app, OPS_STORE)
 if dashboard is not None and os.getenv("ENABLE_DASHBOARD", "True").strip().lower() in ("1", "true", "yes", "on"):
     dashboard.install(
-        app, META, AGENT_NAME, "2.13.0", plus.scrub, snapshot_extra=dashboard_extra,
+        app, META, AGENT_NAME, "2.13.1", plus.scrub, snapshot_extra=dashboard_extra,
         conv_rows=(THREAD_RT.overview if THREAD_RT is not None else None), brain_rows=codex_rows)
 
 
