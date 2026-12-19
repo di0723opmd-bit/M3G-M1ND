@@ -151,6 +151,40 @@ class Runtime:
             raise RuntimeError(f"aucune réponse exploitable : mémoire en pause {THREAD_PAUSE_S // 3600} h")
         return got[0]
 
+    # -------- vue d'ensemble pour le tableau de bord (lecture seule)
+    def overview(self, limit=25):
+        """Une ligne par (fil, interlocuteur), les plus récentes d'abord. Jamais d'exception. Textes déjà assainis par ThreadMemory."""
+        rows = []
+        try:
+            raw = []
+            if self.plus.db_ready():
+                raw = self.plus.db_select(TABLE_MEMORY, {"select": "thread_id,interlocutor,state,fois_reposee,updated_at",
+                                                         "order": "updated_at.desc", "limit": str(int(limit))}) or []
+            elif self.folder.exists():
+                files = sorted(self.folder.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)[:limit]
+                for f in files:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                    stem = f.stem.split("__", 1)
+                    raw.append({"thread_id": stem[0], "interlocutor": stem[1] if len(stem) > 1 else "?", "state": data.get("state", {}),
+                                "fois_reposee": data.get("fois_reposee", 0), "updated_at": f.stat().st_mtime})
+            for item in raw:
+                mem = ca.ThreadMemory.from_state(str(item.get("thread_id") or ""), str(item.get("interlocutor") or "?"),
+                                                 item.get("state") or {}, item.get("fois_reposee") or 0)
+                stamp = item.get("updated_at")
+                try:
+                    epoch = float(stamp) if isinstance(stamp, (int, float)) else __import__("datetime").datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+                    minutes = max(0, int((time.time() - epoch) // 60))
+                    ago = f"{minutes} min" if minutes < 120 else (f"{minutes // 60} h" if minutes < 2880 else f"{minutes // 1440} j")
+                except (TypeError, ValueError):
+                    ago = "?"
+                rows.append({"who": mem.interlocutor, "thread": mem.thread_id, "fois": mem.fois_reposee,
+                             "opened": len(mem.angles_ouverts_par_lui), "handled": len(mem.angles_que_j_ai_traites),
+                             "sources": len(mem.sources_citees), "pending": list(mem.mes_questions_en_attente),
+                             "position": mem.mes_positions[-1] if mem.mes_positions else "", "ago": ago})
+        except Exception as exc:                                # noqa: BLE001
+            logger.warning("Tableau : liste des conversations illisible (%s)", self.plus.scrub(str(exc))[:100])
+        return rows
+
     # -------- les deux moments
     def prepare(self, post_id, author, their_text, comment_id, has_history):
         """Avant la rédaction. Retourne (le bloc à injecter, '' si rien). Aucun appel LLM au premier contact."""
