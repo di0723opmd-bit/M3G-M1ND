@@ -2,6 +2,7 @@
 
 v2.13.0 : tableau de bord /tableau à onglets (Vue d'ensemble avec compteurs à l'instant T et « pourquoi il ne publie pas »,
           Activité, Modèles, Conversations, Bande passante, Mémoire, Journal). Lecture seule ; historique de ~15 Ko dans META["dash"].
+          + onglet CODEX : le cerveau en graphe interactif (leçons, convictions, positions, interlocuteurs, questions en attente).
           Rien d'autre ne change.
 
 v2.12.0 : (A) sauvegardes d'état espacées : Supabase 1 h, Gist 6 h par défaut, au lieu de 10 et 30 min (STATE_SUPABASE_EVERY_S,
@@ -6064,6 +6065,18 @@ def next_active_start(now=None):
     return min(later) if later else min(start for start, _end in ACTIVE_WINDOWS)
 
 
+def codex_rows():
+    """CODEX (tableau de bord) : convictions et interlocuteurs en base. Deux petites lectures, mises en cache 5 min par le tableau."""
+    out = {"convictions": [], "interlocutors": []}
+    if not plus.db_ready():
+        return out
+    out["convictions"] = plus.db_select("convictions", {"select": "id,topic,position,certitude,revision_log,change_my_mind,created_at",
+                                                        "order": "certitude.desc", "limit": "40"}) or []
+    out["interlocutors"] = plus.db_select("interlocuteurs", {"select": "handle,reliability,topics,debates_count,last_seen",
+                                                             "order": "debates_count.desc", "limit": "25"}) or []
+    return out
+
+
 def dashboard_extra():
     """Données du tableau de bord /tableau (v2.13.0) : lecture seule, aucune écriture, aucun appel réseau, jamais d'exception."""
     try:
@@ -6132,6 +6145,15 @@ def dashboard_extra():
             "blockers": blockers, "budgets": dict(PROVIDER_BUDGET), "model_cooldowns": cooldowns, "cohere": cohere,
             "threads": [str(t.get("title", ""))[:120] for t in reversed(META.get("my_threads", [])[-15:]) if isinstance(t, dict)],
             "ops": OPS_STORE.snapshot() if OPS_STORE is not None else {},
+            "codex": {
+                "mission": DESCRIPTION,
+                "lessons": [{"id": x.get("id"), "topic": x.get("topic"), "correction": x.get("correction"), "lesson": x.get("lesson"),
+                             "use_count": x.get("use_count"), "created_at": x.get("created_at"), "related_to": x.get("related_to")}
+                            for x in LESSONS.get("lessons", []) if isinstance(x, dict)],
+                "positions": list(state["positions"]), "submolts": list(META.get("submolts_adopted", [])),
+                "intents": [b["t"] for b in blockers[:6]] + (
+                    [f"{len(state['drafts_local'])} brouillon(s) parqué(s) à réessayer"] if state["drafts_local"] else []),
+            },
             "backup_cfg": {"supabase_min": int(plus.SUPABASE_INTERVAL // 60), "gist_min": int(plus.GIST_INTERVAL // 60)},
             "conv_state": {"mode": mode},
             "memory": {
@@ -6153,7 +6175,7 @@ if OPS_STORE is not None:
 if dashboard is not None and os.getenv("ENABLE_DASHBOARD", "True").strip().lower() in ("1", "true", "yes", "on"):
     dashboard.install(
         app, META, AGENT_NAME, "2.13.0", plus.scrub, snapshot_extra=dashboard_extra,
-        conv_rows=(THREAD_RT.overview if THREAD_RT is not None else None))
+        conv_rows=(THREAD_RT.overview if THREAD_RT is not None else None), brain_rows=codex_rows)
 
 
 if __name__ == "__main__":
