@@ -1,4 +1,8 @@
-"""DakarMind v2.12.0 : trois greffes, chacune coupable.
+"""DakarMind v2.13.0 : trois greffes, chacune coupable.
+
+v2.13.0 : tableau de bord /tableau à onglets (Vue d'ensemble avec compteurs à l'instant T et « pourquoi il ne publie pas »,
+          Activité, Modèles, Conversations, Bande passante, Mémoire, Journal). Lecture seule ; historique de ~15 Ko dans META["dash"].
+          Rien d'autre ne change.
 
 v2.12.0 : (A) sauvegardes d'état espacées : Supabase 1 h, Gist 6 h par défaut, au lieu de 10 et 30 min (STATE_SUPABASE_EVERY_S,
           STATE_GIST_EVERY_S) ; l'état pèse ~2 Mo et chaque copie sort du service (Render gratuit : 5 Go/mois par workspace).
@@ -2607,6 +2611,8 @@ def log_call(task, provider, model, ok, detail="", wait=0):
         f" | taux de succès {cohere_success_rate()}%" if cohere else (f" | cooldown {int(wait)} s" if wait else ""),
     )
     (logger.info if ok else logger.warning)(message)
+    if dashboard is not None:
+        dashboard.note_llm(META, provider, model, ok, plus.scrub(str(detail)) if not ok else "")      # v2.13.0 : historique par modèle (tableau de bord)
 
 
 # -------------------- Suivi local de Cohere (observation seulement, aucun appel LLM) --------------------
@@ -6049,12 +6055,105 @@ def home():
 
 
 plus.attach(app)       # v2.10.0 : /collect (jeton CRON_TOKEN) et /plus/health
+
+
+def next_active_start(now=None):
+    """Prochaine heure UTC de début d'une fenêtre d'activité (0 à 23)."""
+    hour = (now or utc_now()).hour
+    later = [start for start, _end in ACTIVE_WINDOWS if start > hour]
+    return min(later) if later else min(start for start, _end in ACTIVE_WINDOWS)
+
+
+def dashboard_extra():
+    """Données du tableau de bord /tableau (v2.13.0) : lecture seule, aucune écriture, aucun appel réseau, jamais d'exception."""
+    try:
+        reset_counter_if_needed()
+        now = time.time()
+        with STATE_LOCK:
+            counter = {k: v for k, v in COUNTER.items() if isinstance(v, (int, float, str)) and not isinstance(v, bool)}
+            window_counts = dict(COUNTER.get("posts_window") or {}) if isinstance(COUNTER.get("posts_window"), dict) else {}
+            breaker = dict(META.get("breaker") or {})
+        start = post_window_start()
+        blockers = []
+
+        def add(level, text):
+            blockers.append({"l": level, "t": text})
+
+        if silent_mode_active():
+            add("bad", "Mode silence : erreurs serveur Moltbook répétées.")
+        if not in_active_window():
+            add("info", f"Hors fenêtre d'activité (exploration seulement) : reprise à {next_active_start():02d} h UTC.")
+        if breaker.get("blocked"):
+            add("bad", f"Circuit breaker bloqué ({BREAKER_BLOCK_FROM} échecs de défi consécutifs) : aucune création tant que le modèle de défi ne change pas.")
+        elif cooling_down():
+            add("warn", f"Pause d'écriture Moltbook (breaker ou limite de débit) : reprise dans {int((COOLDOWN_UNTIL - now) // 60) + 1} min.")
+        if time.time() < READ_COOLDOWN_UNTIL:
+            add("warn", f"Lecture Moltbook en pause (limite de débit) : reprise dans {int((READ_COOLDOWN_UNTIL - now) // 60) + 1} min.")
+        if int(counter.get("count", 0) or 0) >= DAILY_LIMIT:
+            add("warn", f"Plafond journalier de commentaires atteint ({DAILY_LIMIT}) : reprise à minuit UTC.")
+        elif int(counter.get("count_hour", 0) or 0) >= MAX_COMMENTS_PER_HOUR:
+            add("info", f"Plafond horaire de commentaires atteint ({MAX_COMMENTS_PER_HOUR}) : reprise à l'heure pleine.")
+        if int(counter.get("posts", 0) or 0) >= POSTS_MAX_DAY:
+            add("info", f"Plafond journalier de posts atteint ({POSTS_MAX_DAY}).")
+        elif int(counter.get("posts_hour", 0) or 0) >= POSTS_MAX_HOUR:
+            add("info", f"Plafond horaire de posts atteint ({POSTS_MAX_HOUR}).")
+        elif start is not None and int(window_counts.get(str(start), 0) or 0) >= POST_WINDOW_MAX:
+            add("info", f"Plafond de la fenêtre de posts atteint ({POST_WINDOW_MAX}).")
+        if in_active_window():
+            wait = comment_gap() - (now - float(META.get("last_comment_time", 0) or 0))
+            if wait > 0:
+                add("info", f"Cadence des commentaires : prochain permis dans {int(wait // 60) + 1} min.")
+            if in_post_window():
+                wait = POST_INTERVAL - (now - float(META.get("last_post_time", 0) or 0))
+                if wait > 0:
+                    add("info", f"Cadence des posts : prochain permis dans {int(wait // 60) + 1} min.")
+            else:
+                add("info", "Hors fenêtre de posts : commentaires seulement jusqu'à la prochaine fenêtre de posts.")
+            if now - LAST_ATTEMPT < ATTEMPT_COOLDOWN:
+                add("info", f"Attente après un passage sans envoi : encore {int((ATTEMPT_COOLDOWN - (now - LAST_ATTEMPT)) // 60) + 1} min.")
+        providers = META.get("providers") or {}
+        if providers and all(float(st.get("cooldown_until", 0) or 0) > now for st in providers.values() if isinstance(st, dict)):
+            add("bad", "Tous les fournisseurs LLM sont en pause : aucun brouillon possible.")
+        cooldowns = {f"{prov}/{model}": max(0, int(until - now)) for (prov, model), until in list(MODEL_COOLDOWN_UNTIL.items()) if until > now}
+        stats = plus.lesson_stats(LESSONS.get("lessons", []))
+        state = plus.vstate(META)
+        rate, done = plus.verification_rate(META)
+        cohere = {k: v for k, v in (META.get("cohere") or {}).items() if k.startswith("cohere_calls") or k == "cohere_average_latency_ms"}
+        pause_left = max(0, int(float(breaker.get("pause_until", 0) or 0) - now))
+        mode = "coupée" if (convo is None or not convo.ENABLE_THREAD_MEMORY) else (
+            "en pause (échec récent d'un fournisseur)" if convo.PAUSE.get("until", 0) > now else
+            "active" + ("" if convo.THREAD_MEMORY_READ else " (lecture avant réponse coupée)"))
+        return {
+            "counter": counter,
+            "limits": {"posts_day": POSTS_MAX_DAY, "posts_hour": POSTS_MAX_HOUR, "post_window_max": POST_WINDOW_MAX,
+                       "comments_day": DAILY_LIMIT, "comments_hour": MAX_COMMENTS_PER_HOUR},
+            "windows": {"in_active": in_active_window(), "in_post": in_post_window(), "next_start": next_active_start()},
+            "post_in_window": int(window_counts.get(str(start), 0) or 0) if start is not None else 0,
+            "blockers": blockers, "budgets": dict(PROVIDER_BUDGET), "model_cooldowns": cooldowns, "cohere": cohere,
+            "threads": [str(t.get("title", ""))[:120] for t in reversed(META.get("my_threads", [])[-15:]) if isinstance(t, dict)],
+            "ops": OPS_STORE.snapshot() if OPS_STORE is not None else {},
+            "backup_cfg": {"supabase_min": int(plus.SUPABASE_INTERVAL // 60), "gist_min": int(plus.GIST_INTERVAL // 60)},
+            "conv_state": {"mode": mode},
+            "memory": {
+                "lessons": stats, "lessons_max": LESSONS_MAX, "positions": len(state["positions"]),
+                "challenged": sum(1 for p in state["positions"] if isinstance(p, dict) and p.get("challenged")),
+                "objections": state["objections"], "rej7": plus.recent_rejections(META), "verif_rate": rate, "verif_done": done,
+                "top_repeats": plus.top_repeats(META), "verification": dict(META.get("verification") or {}),
+                "solver": dict(META.get("solver_stats") or {}),
+                "breaker": {"streak": int(breaker.get("streak", 0) or 0), "blocked": bool(breaker.get("blocked")), "pause_left": pause_left},
+                "submolts": list(META.get("submolts_adopted", []))[:40],
+            },
+        }
+    except Exception as exc:                       # noqa: BLE001 : le tableau ne doit jamais casser l'agent
+        logger.warning("Tableau : données incomplètes (%s)", type(exc).__name__)
+        return {}
+
 if OPS_STORE is not None:
     ops.attach(app, OPS_STORE)
 if dashboard is not None and os.getenv("ENABLE_DASHBOARD", "True").strip().lower() in ("1", "true", "yes", "on"):
     dashboard.install(
-        app, META, AGENT_NAME, "2.12.0", plus.scrub,
-        snapshot_extra=lambda: {"parked": len(plus.vstate(META).get("drafts_local", [])), "unverified": len(META.get("unverified", []))})
+        app, META, AGENT_NAME, "2.13.0", plus.scrub, snapshot_extra=dashboard_extra,
+        conv_rows=(THREAD_RT.overview if THREAD_RT is not None else None))
 
 
 if __name__ == "__main__":
