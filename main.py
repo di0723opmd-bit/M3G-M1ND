@@ -1,4 +1,11 @@
-"""DakarMind v2.13.1 : trois greffes, chacune coupable, plus la réciprocité des fils.
+"""DakarMind v2.14.0 : trois greffes, chacune coupable, la réciprocité des fils, plus le dojo d'entraînement.
+
+v2.14.0 : le dojo (dakarmind_training.py, ENABLE_TRAINING, facultatif) : un fil à part teste les leçons de la mémoire sur des
+          exercices dont la bonne réponse est connue, avec des clés d'entraînement à elles (TRAIN_GEMINI_API_KEY,
+          TRAIN_GROQ_API_KEY, TRAIN_OPENROUTER_API_KEY, TRAIN_COHERE_API_KEY ; jamais les clés de production ni de publication),
+          un juge d'une autre famille de modèles, ses propres compteurs et pauses, et aucun appel à Moltbook. Une seule chose
+          change pour l'agent : select_lessons ajoute un bonus aux leçons prouvées et n'injecte jamais les leçons écartées
+          (bonus 0 sans clé, sans fichier ou interrupteur coupé : choix identique à la v2.13.1).
 
 v2.13.1 : les nouveaux fils où l'on converse (l'auteur du post répond, échanges à deux sens, question sans réponse) passent
           avant les fils en étoile ou dont l'auteur ne répond pas, au moment de choisir ce que le triage examine ; simple
@@ -168,6 +175,20 @@ try:
 except Exception:                             # noqa: BLE001
     reciprocity = None
 try:
+    import dakarmind_training as training   # v2.14.0 : dojo d'entraînement (clés dédiées, fil à part) ; absent = ignoré
+except Exception:                             # noqa: BLE001
+    training = None
+
+
+def training_secrets():
+    """Clés d'entraînement à masquer dans les journaux et les sauvegardes (liste vide sans le fichier du dojo)."""
+    try:
+        return list(training.secret_values()) if training is not None else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+try:
     import solveur_nexus                      # solveur strict à lecture double (fichier à côté de main.py) ; absent = ignoré
 except Exception:                             # noqa: BLE001 : un solveur cassé ne doit jamais empêcher le démarrage
     solveur_nexus = None
@@ -251,6 +272,7 @@ ENABLE_VARIATION = env_on("ENABLE_VARIATION")                    # 22 consigne d
 ENABLE_GROQ_MODEL_COOLDOWN = env_on("ENABLE_GROQ_MODEL_COOLDOWN")  # 23 quota du jour Groq : pause du modèle fautif seulement
 ENABLE_POST_TRIM = env_on("ENABLE_POST_TRIM")                    # 24 post trop long : raccourci à des paragraphes entiers au lieu d'être rejeté
 ENABLE_RECIPROCITY = env_on("ENABLE_RECIPROCITY")                # 25 nouveaux fils : ceux où l'on converse passent d'abord (dakarmind_reciprocity.py)
+ENABLE_TRAINING = env_on("ENABLE_TRAINING")                      # 26 dojo : leçons testées sur clés d'entraînement à part (dakarmind_training.py)
 
 KARMA_MIN_POSTS = 2             # posts par format avant de tenir compte de sa moyenne
 KARMA_MIN_AGE = 3600            # un post de moins d'une heure n'a pas encore ses votes
@@ -720,7 +742,7 @@ def backup_state_to_github(force=False):
             "replied": sorted(DEJA_REPONDU)[-2000:],
         }
         payload = plus.canonical(state)
-    secrets = [MOLTBOOK_API_KEY, GITHUB_TOKEN, plus.supabase_key()] + [provider_key(name) for name in PROVIDER_KEYS]
+    secrets = [MOLTBOOK_API_KEY, GITHUB_TOKEN, plus.supabase_key()] + [provider_key(name) for name in PROVIDER_KEYS] + training_secrets()
     return plus.push_backups(
         payload, force=force, secrets=secrets, gist_token=GITHUB_TOKEN if gist_on else "", gist_id=GITHUB_GIST_ID,
     )
@@ -2436,7 +2458,18 @@ def learn_from_thread(post, comments):
         return 0
 
 
-def select_lessons(text):
+def learned_bonus(lesson_id):
+    """v2.14.0 : points ajoutés (leçon prouvée) ou retirés (leçon écartée) par le dojo ; 0.0 sans dojo, sans clé,
+    ou pour une leçon pas encore testée : le choix reste alors celui de la v2.13.1."""
+    if not ENABLE_TRAINING or training is None:
+        return 0.0
+    try:
+        return float(training.bonus(lesson_id))
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def select_lessons(text, exclude=None):
     """Au plus LESSONS_INJECTED_MAX leçons pertinentes pour ce texte : même sujet technique, ou au moins 3 mots
     significatifs en commun. Diversité : une leçon par sujet d'abord, puis (s'il reste de la place) une seconde au plus par
     sujet ; rotation : les leçons déjà très utilisées perdent des points (plus de rente de situation). Sélection locale,
@@ -2446,10 +2479,16 @@ def select_lessons(text):
     scored = []
     with STATE_LOCK:
         for lesson in LESSONS["lessons"]:
+            if exclude and lesson["id"] in exclude:      # v2.14.0 : l'examen du dojo écarte ses propres leçons
+                continue
+            learned = learned_bonus(lesson["id"])        # v2.14.0 : < 0 = leçon écartée par le dojo (elle gênait) : jamais injectée
+            if learned < 0:
+                continue
             overlap = len(tokens & lesson_tokens(f"{lesson['correction']} {lesson['lesson']} {lesson['initial_intuition']}"))
             topical = lesson["topic"] in topics
             if topical or overlap >= 3:
-                scored.append((3 * topical + overlap - 0.5 * min(lesson["use_count"], 4), lesson["created_at"], lesson))
+                scored.append((3 * topical + overlap - 0.5 * min(lesson["use_count"], 4) + learned,
+                               lesson["created_at"], lesson))
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     chosen, taken = [], {}
     for limit in (1, 2):
@@ -5976,7 +6015,7 @@ def dakarmind_loop():
     log_breaker_state()
     log_lessons_state()
     log_cohere_state()
-    plus.configure(AGENT_NAME, [MOLTBOOK_API_KEY, GITHUB_TOKEN, plus.supabase_key()] + [provider_key(n) for n in PROVIDER_KEYS])
+    plus.configure(AGENT_NAME, [MOLTBOOK_API_KEY, GITHUB_TOKEN, plus.supabase_key()] + [provider_key(n) for n in PROVIDER_KEYS] + training_secrets())
     plus.log_startup(META, LESSONS["lessons"])
     seeded = angles.seed_from_titles(META, v29()["titles"]) if (ENABLE_ANGLES and angles is not None) else 0
     logger.info(
@@ -5994,6 +6033,8 @@ def dakarmind_loop():
         " puis ".join(f"{p}/{m}" for p, m in TASK_ROUTES["post"]),
     )
     logger.info("v2.13.1 : réciprocité des fils %s", "active" if (ENABLE_RECIPROCITY and reciprocity is not None) else "coupée ou fichier absent")
+    start_training()
+    logger.info("v2.14.0 : dojo d'entraînement %s", training.status_line() if (training is not None and ENABLE_TRAINING) else "coupé ou fichier absent")
     plus.log_plus_startup(META)
     if OPS_STORE is not None:
         logger.info(
@@ -6104,6 +6145,94 @@ def next_active_start(now=None):
     return min(later) if later else min(start for start, _end in ACTIVE_WINDOWS)
 
 
+# --- v2.14.0 : dojo d'entraînement (dakarmind_training.py, greffe facultative) ----------------------------------------------
+
+TRAINING_WEAVE = "Appuie-toi sur ces notes seulement si elles s'appliquent à ce commentaire ; si aucune ne s'applique, ignore-les."
+
+
+def training_form_problem(text):
+    """Contrôles de FORME sans état pour les réponses du dojo : aucune lecture de META ni de RECENT_OUTPUTS (un texte
+    d'entraînement ne doit jamais dépendre de ce que l'agent a écrit en production), aucune écriture."""
+    text = str(text or "").strip()
+    if not text:
+        return "vide"
+    if not 32 <= len(text) <= int(MAX_REPLY_LENGTH * 1.2):
+        return "longueur"
+    if not ends_cleanly(text):
+        return "phrase coupée"
+    lowered = text.lower()
+    if any(word in lowered for word in BANNED_WORDS):
+        return "mot interdit"
+    if lowered.startswith(GREETINGS):
+        return "salutation"
+    if PERSONAL_RE.search(lowered):
+        return "question personnelle"
+    if has_secret(text) or wallet_like(text):
+        return "secret, lien ou portefeuille"
+    return None
+
+
+def training_notes_block(lessons):
+    """Même mise en forme que lessons_context (introduction, balises, LESSONS_CONTEXT_MAX caractères) pour les leçons données ;
+    sans graphe de connaissances et sans touch_lessons : le dojo ne modifie jamais la mémoire de leçons."""
+    if not lessons:
+        return ""
+    head, tail = f"{LESSONS_INTRO}\n<donnees_externes>\n", "\n</donnees_externes>\n"
+    room = LESSONS_CONTEXT_MAX - len(head) - len(tail)
+    lines = []
+    for lesson in lessons[:LESSONS_INJECTED_MAX]:
+        left = room - sum(len(line) + 1 for line in lines)
+        if left < 60:
+            break
+        lines.append(clip_to(f"- [{lesson['topic']}] {lesson['correction']} {lesson['lesson']}", left))
+    return (head + "\n".join(lines) + tail) if lines else ""
+
+
+def training_user_prompt(topic, content, notes_text):
+    """Prompt de réponse du dojo : même forme que celui de answer() (post, commentaire en balise, notes, consigne de longueur),
+    sans mémoire de fil, sans recherche externe, sans choix aléatoire (la comparaison avec/sans note doit rester propre)."""
+    prompt = f"Post : {fence('(fil technique : ' + str(topic) + ')', 300)}\n"
+    prompt += f"Commentaire auquel répondre :\n{fence(content)}\n\n"
+    if notes_text:
+        prompt += notes_text + "\n" + TRAINING_WEAVE + "\n"
+    prompt += (
+        "Réponds à l'idée précise de ce commentaire, dans sa langue. Longueur : 2 à 6 phrases, 900 caractères au maximum, "
+        "chaque phrase terminée proprement ; ni lien, ni clé, ni adresse. Écris en paragraphes, sans puces, sans gras, "
+        "sans étiquette. Réponds toujours : jamais SKIP."
+    )
+    return prompt
+
+
+def training_summary():
+    """Résumé du dojo pour le tableau : sans clé, sans texte de leçon, jamais d'exception."""
+    if training is None or not ENABLE_TRAINING:
+        return {}
+    try:
+        return training.summary()
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def start_training():
+    """Lance le fil du dojo (clés TRAIN_*_API_KEY, passerelle et compteurs à part). Sans clé, sans fichier ou interrupteur coupé :
+    rien ne démarre et l'agent se comporte comme en v2.13.1. Jamais d'exception."""
+    if training is None or not ENABLE_TRAINING:
+        return None
+    if not ENABLE_LESSONS:
+        logger.info("Entraînement : mémoire de leçons coupée (ENABLE_LESSONS=False), rien à entraîner")
+        return None
+    try:
+        return training.start(
+            lessons=LESSONS, lock=STATE_LOCK, meta=META, save_meta=save_meta, system_prompt=REPLY_SYSTEM,
+            user_prompt=training_user_prompt, notes_block=training_notes_block, select=select_lessons,
+            form_problem=training_form_problem, finish=complete_sentences,
+            forbidden=[MOLTBOOK_API_KEY, GITHUB_TOKEN, plus.supabase_key()] + [provider_key(n) for n in PROVIDER_KEYS],
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Entraînement : démarrage impossible (%s)", type(exc).__name__)
+        return None
+
+
 def codex_rows():
     """CODEX (tableau de bord) : convictions et interlocuteurs en base. Deux petites lectures, mises en cache 5 min par le tableau."""
     out = {"convictions": [], "interlocutors": []}
@@ -6184,6 +6313,7 @@ def dashboard_extra():
             "blockers": blockers, "budgets": dict(PROVIDER_BUDGET), "model_cooldowns": cooldowns, "cohere": cohere,
             "threads": [str(t.get("title", ""))[:120] for t in reversed(META.get("my_threads", [])[-15:]) if isinstance(t, dict)],
             "ops": OPS_STORE.snapshot() if OPS_STORE is not None else {},
+            "training": training_summary(),
             "codex": {
                 "mission": DESCRIPTION,
                 "lessons": [{"id": x.get("id"), "topic": x.get("topic"), "correction": x.get("correction"), "lesson": x.get("lesson"),
@@ -6213,7 +6343,7 @@ if OPS_STORE is not None:
     ops.attach(app, OPS_STORE)
 if dashboard is not None and os.getenv("ENABLE_DASHBOARD", "True").strip().lower() in ("1", "true", "yes", "on"):
     dashboard.install(
-        app, META, AGENT_NAME, "2.13.1", plus.scrub, snapshot_extra=dashboard_extra,
+        app, META, AGENT_NAME, "2.14.0", plus.scrub, snapshot_extra=dashboard_extra,
         conv_rows=(THREAD_RT.overview if THREAD_RT is not None else None), brain_rows=codex_rows)
 
 
