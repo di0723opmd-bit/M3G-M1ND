@@ -1,4 +1,4 @@
-"""dakarmind_training.py 1.0.0 : le « dojo » de DakarMind (route d'entraînement, greffe facultative de la v2.14.0).
+"""dakarmind_training.py 1.1.0 : le « dojo » de DakarMind (route d'entraînement, greffe facultative de la v2.14.0).
 
 CE QUE C'EST. DakarMind ramasse des leçons dans de vrais fils (intuition de départ -> correction -> leçon). Jusqu'ici rien ne
 mesurait si une leçon aide : le choix reposait sur la ressemblance des mots. Le dojo teste les leçons sur des exercices dont la
@@ -25,6 +25,9 @@ identique à une clé de production, de publication ou de sauvegarde est refusé
 part (aucun partage avec main.py). AUCUN appel à Moltbook : ce fichier ne lit que la mémoire locale et n'écrit que dans
 META["train"]. Clés masquées dans tous les journaux. Rien ici ne lève d'exception vers l'appelant.
 
+v1.1.0 (v2.15.0 de main) : un rappel facultatif on_event(genre, id de la leçon, sujet, texte, ok) signale chaque test, chaque verdict et
+chaque examen (CODEX du tableau de bord) ; status_of(id) donne le statut de la leçon. Sans rappel : rien ne change.
+
 Étape 1 (cette version) : leçons + examen. Étapes suivantes prévues, non incluses : convictions par duels, exemples de forme.
 """
 
@@ -41,7 +44,7 @@ from datetime import datetime, timezone
 
 logger = logging.getLogger("dakarmind")
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 PROVIDERS = ("gemini", "groq", "openrouter", "cohere")
 BASE_URLS = {   # mêmes adresses que main.py (API de compatibilité OpenAI de chaque fournisseur)
@@ -347,8 +350,9 @@ class Trainer:
 
     def __init__(self, *, lessons, lock, meta, save_meta, system_prompt, user_prompt, notes_block, select,
                  form_problem=None, finish=None, forbidden=(), gateway=None, env=None, clock=time.time, sleep=None,
-                 rng=None, cfg=None):
+                 rng=None, cfg=None, on_event=None):
         self.env = os.environ if env is None else env
+        self.on_event = on_event
         self.cfg = cfg or Config(self.env)
         self.lessons, self.lock, self.meta, self.save_meta = lessons, lock, meta, save_meta
         self.system_prompt, self.user_prompt, self.notes_block, self.select = system_prompt, user_prompt, notes_block, select
@@ -756,8 +760,21 @@ class Trainer:
             proof["pr"] += 1 if result["parrot"] else 0
             proof["sib"] = (proof["sib"] + [sibling["id"]])[-40:]
             proof["at"] = self.clock() if not proof.get("rt") else proof["at"]
+            self._notify("dojo_probe", lid, lesson["topic"],
+                         f"test {proof['n']} de « {safe_text(lesson['c'], 36)} » : " + ("elle aide" if result["d"] > 0 else "elle gêne" if result["d"] < 0 else "sans effet"),
+                         result["d"] >= 0)
             self._settle(lid, proof, lesson, final=False)
         return True
+
+    def _notify(self, kind, lid="", topic="", text="", ok=True):
+        """Rappel facultatif vers main (CODEX). Ne lève jamais, ne dépend d'aucun état du dojo."""
+        callback = self.on_event
+        if callback is None:
+            return
+        try:
+            callback(kind, str(lid), str(topic), safe_text(text, 90), bool(ok))
+        except Exception:                                          # noqa: BLE001
+            return
 
     def _settle(self, lid, proof, lesson, final):
         """Décide du statut (sous le verrou), journalise les changements."""
@@ -774,6 +791,9 @@ class Trainer:
             measured = gain_and_z(proof, self.state["placebo"], self.cfg)
             detail = f"n={proof['n']}, gain {measured[0]:+.2f}, z {measured[1]:+.2f}" if measured else f"n={proof['n']}"
             logger.info("Entraînement : leçon %s [%s] %s -> %s (%s)", lid, lesson["topic"], before, after, detail)
+            label = {"proven": "prouvée", "promising": "prometteuse", "refuted": "écartée (elle gênait)"}.get(after)
+            if label:
+                self._notify("dojo_verdict", lid, lesson["topic"], f"verdict : « {safe_text(lesson['c'], 36)} » {label}", after != "refuted")
 
     # ---- examen -----------------------------------------------------------------------------------------------
 
@@ -860,6 +880,8 @@ class Trainer:
             logger.info("Entraînement : examen du %s : atteint le point cible mémoire en marche %.0f %% / coupée %.0f %% "
                         "(préférence du juge %+.2f) sur %d exercice(s) avec notes, %d sans notes ou ratés | %s",
                         today, 100 * point["on"], 100 * point["off"], point["pref"], n, point["skip"], self.budget_line())
+            self._notify("dojo_exam", "", "", f"examen : mémoire en marche {100 * point['on']:.0f} % / coupée {100 * point['off']:.0f} %",
+                         point["on"] >= point["off"])
         else:
             logger.info("Entraînement : examen du %s : aucun exercice avec notes (mémoire trop mince) | %s", today, self.budget_line())
 
@@ -938,6 +960,13 @@ class Trainer:
         self.persist(force=True)
 
     # ---- lecture seule ----------------------------------------------------------------------------------------
+
+    def status_of(self, lesson_id):
+        """Statut effectif d'une leçon au dojo (« testing », « promising », « proven », « refuted », « neutral », « nosib »), « » si jamais testée."""
+        proof = self.state["proofs"].get(str(lesson_id))
+        if not proof:
+            return ""
+        return str((proof.get("was") if proof.get("rt") else proof.get("s")) or "")
 
     def bonus(self, lesson_id):
         proof = self.state["proofs"].get(str(lesson_id))
@@ -1029,6 +1058,16 @@ def bonus(lesson_id):
         return trainer.bonus(lesson_id)
     except Exception:                                              # noqa: BLE001
         return 0.0
+
+
+def status_of(lesson_id):
+    trainer = TRAINER
+    if trainer is None or not trainer.cfg.enabled:
+        return ""
+    try:
+        return trainer.status_of(lesson_id)
+    except Exception:                                              # noqa: BLE001
+        return ""
 
 
 def summary():
