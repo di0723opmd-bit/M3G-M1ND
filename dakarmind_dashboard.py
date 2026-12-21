@@ -1,8 +1,13 @@
-"""dakarmind_dashboard.py 2.0.0 : tableau de bord /tableau à onglets pour DakarMind (greffe facultative, lecture seule).
+"""dakarmind_dashboard.py 2.2.0 : tableau de bord /tableau à onglets pour DakarMind (greffe facultative, lecture seule).
 
 Onglets : Vue d'ensemble (compteurs à l'instant T, plafonds, « pourquoi ne publie-t-il pas »), Activité (heure par heure, 14 jours),
 Modèles (appels et échecs par fournisseur et modèle, 7 jours), Conversations (mémoire du fil), Bande passante (30 jours, projection),
 Mémoire (leçons, tics, vérification), Journal (événements filtrables), CODEX (le cerveau : graphe interactif).
+
+v2.2.0 (CODEX vivant, interrupteur ENABLE_BRAIN_PULSE, « True » par défaut) : le cerveau grandit avec la mémoire (taille du cœur, des sujets
+et des leçons, nœuds « +N leçons », compteurs) et chaque action réelle de l'agent (lecture, triage, défi, suivi, sauvegarde, brouillon,
+leçon apprise ou utilisée, test du dojo) fait circuler un signal sur la vraie route cœur -> sujet -> leçon. Interrupteur coupé :
+l'ancien CODEX, à l'identique.
 
 Aucune clé, aucune variable d'environnement, aucun texte de brouillon n'est affiché. Aucun script externe : un peu de JavaScript
 intégré (onglets, filtres, actualisation) protégé par un nonce ; sans JavaScript, tous les onglets s'affichent à la suite.
@@ -21,6 +26,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -31,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 logger = logging.getLogger("dakarmind")
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 STARTED = time.time()
 LOCK = threading.RLock()
 RESPONSES_HOST = "(réponses servies)"
@@ -56,8 +62,10 @@ def _num(value, default=0):
     try:
         if isinstance(value, bool):
             return default
-        return float(value) if isinstance(value, float) else int(value)
-    except (TypeError, ValueError):
+        if isinstance(value, float):
+            return value if math.isfinite(value) else default      # NaN / infini (JSON permissif) : valeur par défaut, jamais d'exception
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -254,14 +262,64 @@ def install_hooks():
 
 # --------------------------------------------------------------------------- journal en mémoire
 
-BRAIN = deque(maxlen=80)    # événements en direct du CODEX : (id, genre, texte, ok)
+BRAIN = deque(maxlen=200)   # événements en direct du CODEX : (id, genre, texte, ok[, références, heure])
 _EV = {"n": 0}
+EV_LOCK = threading.Lock()  # verrou à part, jamais tenu pendant un journal : le gestionnaire de logs peut donc émettre sans risque
+ACT = {"day": "", "n": {}}  # compteurs du jour (UTC) par genre d'événement, remis à zéro à minuit
+
+PULSE_KINDS = frozenset(("read", "triage", "challenge", "breaker", "follow", "save", "draft",
+                         "lesson_use", "lesson_new", "dojo_probe", "dojo_verdict", "dojo_exam"))
 
 
-def _emit(kind, text, ok=1):
-    with LOCK:
+def pulse_on():
+    """ENABLE_BRAIN_PULSE (« True » par défaut) : CODEX vivant. Lu à chaque appel, donc modifiable sans code."""
+    return os.getenv("ENABLE_BRAIN_PULSE", "True").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _emit(kind, text, ok=1, refs=None):
+    with EV_LOCK:
         _EV["n"] += 1
-        BRAIN.append({"i": _EV["n"], "k": kind, "t": str(text)[:90], "ok": 1 if ok else 0})
+        row = {"i": _EV["n"], "k": kind, "t": str(text)[:90], "ok": 1 if ok else 0}
+        if pulse_on():
+            if refs:
+                row["r"] = [str(r)[:70] for r in list(refs)[:4]]
+            row["ts"] = int(time.time())
+            day = _today()
+            if ACT["day"] != day:
+                ACT["day"], ACT["n"] = day, {}
+            name = str(text) if kind == "pub" else kind
+            if kind != "pub" or name in ("post", "comment", "unverified"):
+                ACT["n"][name] = ACT["n"].get(name, 0) + 1
+        BRAIN.append(row)
+
+
+def act_today():
+    """Compteurs d'événements du jour (UTC), copie."""
+    with EV_LOCK:
+        return dict(ACT["n"]) if ACT["day"] == _today() else {}
+
+
+def ref_lesson(lesson_id):
+    return "l:" + str(lesson_id)
+
+
+def ref_topic(name):
+    return "t:" + (_key(name) or "divers")
+
+
+def ref_person(handle):
+    return "i:" + _clip(handle, 40).lower()
+
+
+def pulse(kind, text="", ok=True, refs=None):
+    """Un fait réel de plus dans le cerveau (CODEX). Sans effet si l'interrupteur est coupé ; ne lève jamais ; mémoire bornée."""
+    try:
+        if kind not in PULSE_KINDS or not pulse_on():
+            return False
+        _emit(kind, _clip(text, 90), ok, refs)
+        return True
+    except Exception:                              # noqa: BLE001
+        return False
 
 
 PROVIDERS_SEEN = {}        # fournisseur -> {"error": motif court, "at": epoch}
@@ -272,6 +330,42 @@ SAVE_RE = re.compile(r"^État sauvegardé dans (Supabase|le Gist) \((\d+) Ko")
 JOURNAL_RE = re.compile(r"^(Envoi de ce tour|Commentaires :|Posts :|Aujourd'hui \(UTC\)|Exploration|État sauvegardé|Sauvegardes|"
                         r"Mémoire du fil|Conversation|Tableau|Circuit|Silent|Suivi|Diagnostic|Collecte)")
 PUB_RE = re.compile(r"^(Envoi de ce tour|Commentaires :|Posts :|Aujourd'hui \(UTC\))")
+
+
+# Lignes de journal de main.py qui deviennent des signaux du CODEX (v2.2.0). Chaque motif est vérifié contre les vrais messages
+# de main.py par le test « test_pulse_log ». Les leçons et le dojo ne passent PAS par ici : main.py les signale lui-même.
+PULSE_PREFIXES = ("Lecture :", "Triage", "Vérification :", "Échec de vérification", "Circuit breaker :", "Suivi :", "État sauvegardé",
+                  "Post :", "Brouillon")
+PULSE_LOG = (
+    (re.compile(r"^Lecture : (\d+) posts, (\d+) réponses possibles"), "read", lambda m: (f"{m.group(1)} posts, {m.group(2)} réponses possibles", 1, None)),
+    (re.compile(r"^Triage indisponible"), "triage", lambda m: ("triage indisponible, réponses reportées", 0, None)),
+    (re.compile(r"^Triage : aucun des (\d+) fils"), "triage", lambda m: (f"aucun des {m.group(1)} fils retenu", 1, None)),
+    (re.compile(r"^Vérification : réussie"), "challenge", lambda m: ("défi de vérification réussi", 1, None)),
+    (re.compile(r"^Échec de vérification"), "challenge", lambda m: ("défi de vérification échoué", 0, None)),
+    (re.compile(r"^Circuit breaker : (\d+) échec"), "breaker", lambda m: (f"circuit breaker : {m.group(1)} échec(s) de défi de suite", 0, None)),
+    (re.compile(r"^Suivi : (\S+) \(HTTP (\d+)\)"), "follow",
+     lambda m: (f"suivi de {m.group(1)} (HTTP {m.group(2)})", 1 if m.group(2) in ("200", "201", "409") else 0, [ref_person(m.group(1))])),
+    (re.compile(r"^État sauvegardé dans (Supabase|le Gist) \((\d+) Ko"), "save", lambda m: (f"état sauvegardé : {m.group(1)}, {m.group(2)} Ko", 1, None)),
+    (re.compile(r"^Post : format (\S+), langue (\S+), sujet (.+?), angle"), "draft",
+     lambda m: (f"post en préparation : sujet {m.group(3)}", 1, [ref_topic(m.group(3))])),
+    (re.compile(r"^Brouillon rejeté : (.*)"), "draft", lambda m: ("brouillon rejeté : " + m.group(1), 0, None)),
+    (re.compile(r"^Brouillon réparé"), "draft", lambda m: ("brouillon réparé", 1, None)),
+)
+
+
+def pulse_from_log(message):
+    """(genre, texte, ok, références) si la ligne de journal est un fait du CODEX, sinon None. Aucune exception."""
+    try:
+        if not message.startswith(PULSE_PREFIXES):
+            return None
+        for pattern, kind, build in PULSE_LOG:
+            found = pattern.match(message)
+            if found:
+                text, ok, refs = build(found)
+                return kind, text, ok, refs
+    except Exception:                              # noqa: BLE001
+        return None
+    return None
 
 
 class LogRing(logging.Handler):
@@ -294,6 +388,10 @@ class LogRing(logging.Handler):
             found = SAVE_RE.match(message)
             if found:
                 STATS["saved"][found.group(1)] = {"kb": int(found.group(2)), "at": now}
+            if pulse_on() and message.startswith(PULSE_PREFIXES):   # v2.2.0 : la ligne de journal devient un signal du CODEX
+                fact = pulse_from_log(self.scrub(message))          # (clés masquées AVANT la lecture ; verrou à part, sans journal)
+                if fact:
+                    pulse(fact[0], fact[1], fact[2], fact[3])
             warn = record.levelno >= logging.WARNING
             if warn:
                 stamp = datetime.fromtimestamp(record.created, timezone.utc).strftime("%H:%M:%S")
@@ -680,6 +778,9 @@ def tab_journal(ctx):
 # --------------------------------------------------------------------------- CODEX : le cerveau (graphe)
 
 CODEX_CAPS = {"models": 12, "lessons": 100, "convictions": 40, "positions": 40, "interlocutors": 25, "pending": 12, "intents": 10, "submolts": 20, "topics": 24}
+# v2.2.0 (interrupteur ENABLE_BRAIN_PULSE) : plus de sujets et de leçons dessinés ; le reste est compté dans des nœuds « +N ».
+GROW_CAPS = {**CODEX_CAPS, "lessons": 140, "topics": 40}
+DOJO_CODE = {"proven": "p", "promising": "m", "refuted": "r", "testing": "t"}
 
 
 def _clip(text, n):
@@ -704,60 +805,101 @@ def _epoch(raw):
 def build_codex(cx, rows, agent):
     """Graphe du cerveau à partir de ce que l'agent a RÉELLEMENT stocké. Aucune donnée inventée : un nœud = une ligne en mémoire.
     cx : leçons, positions, communautés, intentions, mission (venus de main) ; rows : convictions et interlocuteurs (Supabase).
-    Retourne {"n": [[type, libellé, détail, taille, date, drapeau, certitude], ...], "e": [[a, b], ...], "t0": min, "t1": max}."""
+    Retourne {"n": [[type, libellé, détail, taille, date, drapeau, certitude, identifiant(, utilisations, dernière utilisation, dojo)], ...],
+    "e": [[a, b], ...], "t0": min, "t1": max}. Interrupteur ENABLE_BRAIN_PULSE coupé : le graphe de la v2.13.x, à l'identique.
+    Interrupteur actif : la taille du cœur, des sujets et des leçons suit la mémoire sans plafond à 9 utilisations, 40 sujets et 140 leçons
+    sont dessinés, le reste est compté dans des nœuds « +N », et la clé « s » donne les compteurs (aucune donnée inventée)."""
     cx = cx if isinstance(cx, dict) else {}
     rows = rows if isinstance(rows, dict) else {}
+    grow = pulse_on()
+    caps = GROW_CAPS if grow else CODEX_CAPS
     nodes, index, edges = [], {}, set()
 
-    def node(ident, kind, label, detail="", size=3.0, t=0, flag=0, cert=None):
+    def node(ident, kind, label, detail="", size=3.0, t=0, flag=0, cert=None, extra=None):
         if ident in index:
             return index[ident]
         index[ident] = len(nodes)
-        nodes.append([kind, _clip(label, 70), _clip(detail, 420), round(float(size), 1), int(t), int(flag), cert, ident])
+        nodes.append([kind, _clip(label, 70), _clip(detail, 420), round(float(size), 1), int(t), int(flag), cert, ident] + (extra or []))
         return index[ident]
 
     def link(a, b):
         if a is not None and b is not None and a != b:
             edges.add((min(a, b), max(a, b)))
 
-    core = node("core", "core", agent, cx.get("mission") or "", 10)
     lessons = [x for x in (cx.get("lessons") or []) if isinstance(x, dict)]
+    conv_rows = [r for r in (rows.get("convictions") or []) if isinstance(r, dict)][:caps["convictions"]]
+    pos_rows = [x for x in (cx.get("positions") or []) if isinstance(x, dict)][-caps["positions"]:]
+    ppl_rows = [r for r in (rows.get("interlocutors") or []) if isinstance(r, dict) and _clip(r.get("handle"), 40)][:caps["interlocutors"]]
+    memory_total = len(lessons) + len(conv_rows) + len(pos_rows) + len(ppl_rows)
+    # v2.2.0 : le cœur grandit avec la mémoire (échelle logarithmique : 0 -> 10, 100 -> 15, 2000 -> 18)
+    core = node("core", "core", agent, cx.get("mission") or "", 10 + min(8.0, 1.6 * math.log1p(memory_total / 4.0)) if grow else 10)
     per_topic = {}
     for item in lessons:
         per_topic[_key(item.get("topic"))] = per_topic.get(_key(item.get("topic")), 0) + 1
     topic_ids = {}
+    drawn_topics = {k for k, _c in sorted(per_topic.items(), key=lambda kv: -kv[1])[:caps["topics"]]}
+    rest_topics = [k for k in per_topic if k not in drawn_topics] if grow else []
+    rest_lessons = sum(per_topic[k] for k in rest_topics)
+    rest = {"idx": None}
+
+    def rest_node():
+        """Regroupement des sujets non dessinés (interrupteur actif) : leurs leçons dessinées s'y accrochent."""
+        if rest["idx"] is None:
+            rest["idx"] = node("more:*", "more", f"+{len(rest_topics)} autres sujets",
+                               f"{len(rest_topics)} sujet(s) de plus en mémoire, {rest_lessons} leçon(s), non dessinés un par un.",
+                               3 + min(3.0, 0.8 * math.log1p(len(rest_topics))), 0, 0, None, [rest_lessons])
+            link(core, rest["idx"])
+        return rest["idx"]
 
     def topic(name):
         key = _key(name) or "divers"
         if key not in topic_ids:
-            if len([k for k in topic_ids]) >= CODEX_CAPS["topics"]:
-                return core
+            if len([k for k in topic_ids]) >= caps["topics"]:
+                return rest_node() if (grow and rest_topics) else core
             count = per_topic.get(key, 0)
-            topic_ids[key] = node("t:" + key, "topic", key, f"Sujet : {count} leçon(s) en mémoire.", 4 + min(5, count ** 0.5 / 2))
+            topic_ids[key] = node("t:" + key, "topic", key, f"Sujet : {count} leçon(s) en mémoire.",
+                                  4 + min(10.0, 2.0 * math.log1p(count)) if grow else 4 + min(5, count ** 0.5 / 2))
             link(core, topic_ids[key])
         return topic_ids[key]
 
-    for key, _count in sorted(per_topic.items(), key=lambda kv: -kv[1])[:CODEX_CAPS["topics"]]:
+    for key, _count in sorted(per_topic.items(), key=lambda kv: -kv[1])[:caps["topics"]]:
         topic(key)
-    by_use = sorted(lessons, key=lambda x: (-int(_num(x.get("use_count"))), str(x.get("created_at") or "")))[:int(CODEX_CAPS["lessons"] * 0.7)]
-    newest = sorted(lessons, key=lambda x: str(x.get("created_at") or ""), reverse=True)[:CODEX_CAPS["lessons"]]
+    by_use = sorted(lessons, key=lambda x: (-int(_num(x.get("use_count"))), str(x.get("created_at") or "")))[:int(caps["lessons"] * 0.7)]
+    newest = sorted(lessons, key=lambda x: str(x.get("created_at") or ""), reverse=True)[:caps["lessons"]]
     chosen, taken = [], set()
     for item in by_use + newest:                   # les plus utilisées ET les plus récentes : une leçon neuve apparaît tout de suite
-        if str(item.get("id")) not in taken and len(chosen) < CODEX_CAPS["lessons"]:
+        if str(item.get("id")) not in taken and len(chosen) < caps["lessons"]:
             taken.add(str(item.get("id")))
             chosen.append(item)
-    chosen_ids = {}
+    chosen_ids, shown_per_topic, dojo_count = {}, {}, {}
     for item in chosen:
         ident = "l:" + str(item.get("id"))
         text = f"{_clip(item.get('correction'), 160)} — {_clip(item.get('lesson'), 200)}"
-        idx = node(ident, "lesson", item.get("correction") or item.get("lesson") or "leçon", text, 2 + min(3, int(_num(item.get("use_count"))) ** 0.5),
-                   _epoch(item.get("created_at")))
+        use = int(_num(item.get("use_count")))
+        code = DOJO_CODE.get(str(item.get("dojo") or ""), "")
+        idx = node(ident, "lesson", item.get("correction") or item.get("lesson") or "leçon", text,
+                   2 + min(5.5, 1.3 * math.log1p(use)) if grow else 2 + min(3, use ** 0.5), _epoch(item.get("created_at")),
+                   extra=[use, _epoch(item.get("last_used_at")), code] if grow else None)
         chosen_ids[str(item.get("id"))] = idx
+        shown_per_topic[_key(item.get("topic")) or "divers"] = shown_per_topic.get(_key(item.get("topic")) or "divers", 0) + 1
         link(idx, topic(item.get("topic")))
+    if grow:
+        for item in lessons:                       # le dojo se compte sur TOUTES les leçons, dessinées ou non
+            code = DOJO_CODE.get(str(item.get("dojo") or ""), "")
+            if code:
+                dojo_count[code] = dojo_count.get(code, 0) + 1
+        for key in sorted(topic_ids):              # « +N leçons » : celles d'un sujet dessiné qui ne le sont pas
+            hidden = per_topic.get(key, 0) - shown_per_topic.get(key, 0)
+            if hidden > 0:
+                link(node("more:" + key, "more", f"+{hidden} leçon(s)",
+                          f"{hidden} leçon(s) du sujet « {key} » existent en mémoire sans être dessinées (le dessin garde les plus utilisées et les plus récentes).",
+                          2.5 + min(2.5, 0.6 * math.log1p(hidden)), 0, 0, None, [hidden]), topic_ids[key])
+        if rest_topics:
+            rest_node()
     for item in chosen:
         for other in item.get("related_to") or []:
             link(chosen_ids.get(str(item.get("id"))), chosen_ids.get(str(other)))
-    for i, row in enumerate([r for r in (rows.get("convictions") or []) if isinstance(r, dict)][:CODEX_CAPS["convictions"]]):
+    for i, row in enumerate([r for r in (rows.get("convictions") or []) if isinstance(r, dict)][:caps["convictions"]]):
         log = row.get("revision_log") if isinstance(row.get("revision_log"), list) else []
         revised = f" Révisée {len(log)} fois (dernière raison : {_clip(log[-1].get('reason'), 120)})." if log and isinstance(log[-1], dict) else ""
         cert = int(_num(row.get("certitude"), 5))
@@ -765,13 +907,13 @@ def build_codex(cx, rows, agent):
                    f"Certitude {cert}/10. {_clip(row.get('position'), 260)} Pour me faire changer d'avis : {_clip(row.get('change_my_mind'), 100)}.{revised}",
                    3 + cert / 2, _epoch(row.get("created_at")), 1 if log else 0, cert)
         link(idx, topic(row.get("topic")))
-    for i, item in enumerate([x for x in (cx.get("positions") or []) if isinstance(x, dict)][-CODEX_CAPS["positions"]:]):
+    for i, item in enumerate([x for x in (cx.get("positions") or []) if isinstance(x, dict)][-caps["positions"]:]):
         idx = node(f"p:{i}", "position", item.get("t") or "position", f"Position publiée ({_clip(item.get('fmt'), 20)}), {_clip(item.get('day'), 12)}."
                    + (f" Contestée {int(_num(item.get('challenged')))} fois." if item.get("challenged") else ""), 3, _epoch(item.get("day")),
                    1 if item.get("challenged") else 0)
         link(idx, topic(item.get("subject")))
     people = {}
-    for row in [r for r in (rows.get("interlocutors") or []) if isinstance(r, dict)][:CODEX_CAPS["interlocutors"]]:
+    for row in [r for r in (rows.get("interlocutors") or []) if isinstance(r, dict)][:caps["interlocutors"]]:
         handle = _clip(row.get("handle"), 40)
         if not handle:
             continue
@@ -785,24 +927,40 @@ def build_codex(cx, rows, agent):
                 if key and (key in name.lower() or name.lower() in key):
                     link(idx, tid)
                     break
-    for i, item in enumerate([x for x in (cx.get("pending") or []) if isinstance(x, dict)][:CODEX_CAPS["pending"]]):
+    for i, item in enumerate([x for x in (cx.get("pending") or []) if isinstance(x, dict)][:caps["pending"]]):
         who = _clip(item.get("who"), 40).lower()
         idx = node(f"q:{i}", "wait", item.get("q") or "question", f"J'attends sa réponse (laissée sans réponse {int(_num(item.get('fois')))} fois).", 3, 0, 1 if item.get("fois") else 0)
         link(idx, people.get(who, core))
-    for i, text in enumerate([x for x in (cx.get("intents") or []) if isinstance(x, str)][:CODEX_CAPS["intents"]]):
+    for i, text in enumerate([x for x in (cx.get("intents") or []) if isinstance(x, str)][:caps["intents"]]):
         link(node(f"w:{i}", "will", text, "Ce qu'il fait ou attend maintenant (lu dans ses vrais compteurs et plafonds).", 3.5), core)
-    for row in [x for x in (cx.get("models") or []) if isinstance(x, dict)][:CODEX_CAPS["models"]]:
+    for row in [x for x in (cx.get("models") or []) if isinstance(x, dict)][:caps["models"]]:
         calls, fails = int(_num(row.get("calls"))), int(_num(row.get("fails")))
         link(node("m:" + str(row.get("k")), "model", str(row.get("k")).split("/", 1)[-1], f"{calls} appel(s) aujourd'hui, {fails} échec(s)."
                   + (f" Dernière erreur : {_clip(row.get('err'), 60)}." if row.get("err") else ""), 3 + min(4, calls ** 0.5 / 3), 0,
                   1 if calls and fails / calls >= 0.5 else 0), core)
-    for name in [x for x in (cx.get("submolts") or []) if isinstance(x, str)][:CODEX_CAPS["submolts"]]:
+    for name in [x for x in (cx.get("submolts") or []) if isinstance(x, str)][:caps["submolts"]]:
         link(node("s:" + name, "place", name, "Communauté suivie.", 2.5), core)
     dates = [n[4] for n in nodes if n[4] > 0]
-    return {"n": nodes, "e": [list(e) for e in sorted(edges)], "t0": min(dates) if dates else 0, "t1": max(dates) if dates else 0}
+    out = {"n": nodes, "e": [list(e) for e in sorted(edges)], "t0": min(dates) if dates else 0, "t1": max(dates) if dates else 0}
+    if grow:
+        out["p"] = 1
+        out["s"] = {"lessons": len(lessons), "topics": len(per_topic), "convictions": len(conv_rows), "positions": len(pos_rows),
+                    "people": len(ppl_rows), "shown": len(nodes), "hidden": max(0, len(lessons) - len(chosen)), "dojo": dojo_count}
+    return out
+
+
+def dojo_brief(training):
+    """Résumé du dojo pour le bandeau du CODEX (résumé de main : aucune clé, aucun texte de leçon). {} si pas de dojo."""
+    if not isinstance(training, dict) or not training:
+        return {}
+    exam = training.get("exam") if isinstance(training.get("exam"), dict) else {}
+    stats = training.get("stats") if isinstance(training.get("stats"), dict) else {}
+    return {"probes": int(_num(stats.get("probes"))), "exams": int(_num(stats.get("exams"))), "on7": exam.get("on7"), "off7": exam.get("off7"),
+            "on": bool(training.get("providers")) and bool(training.get("enabled", True))}
 
 
 def tab_codex(ctx):
+    live = pulse_on()
     return ("<p class='note'>Le cerveau de l'agent, fait uniquement de ce qu'il a réellement stocké : leçons, convictions, positions publiées, "
             "interlocuteurs, questions en attente, communautés, et ce qu'il fait ou attend maintenant. Rien n'est inventé : un point = une ligne en mémoire. Les nouveaux points apparaissent en direct, et l'activité réelle de l'agent (appels aux modèles, publications, leçons utilisées) fait circuler des signaux. "
             "Clique un point pour voir sa route jusqu'au cœur ; fais glisser, zoome à la molette ou avec + et −.</p>"
@@ -810,6 +968,7 @@ def tab_codex(ctx):
             "<button id='cx-in'>+</button><button id='cx-out'>−</button><button id='cx-fit'>recentrer</button><button id='cx-play'>▶ rejouer son histoire</button>"
             "<input id='cx-t' type='range' min='0' max='1000' value='1000'><span id='cx-d' class='note'></span></div>"
             "<div id='cx-leg' class='cx-leg'></div>"
+            + ("<div id='cx-stats' class='cx-stats'></div>" if live else "") +
             "<div class='cx-wrap'><canvas id='cx' aria-label='graphe du cerveau'></canvas><aside><div id='cx-side'><b>Choisis un point</b>"
             "<p class='note'>Le panneau montre ce que ce point contient et la route qui le relie au cœur.</p></div>"
             "<h3>En direct <span id='cx-live' class='note'>…</span></h3><div id='cx-feed' class='feed'></div></aside></div>"
@@ -820,24 +979,34 @@ CODEX_JS = r"""
 (function(){
 var d=document,cv=d.getElementById('cx');if(!cv)return;
 var started=false,N=[],M={},E=[],adj=[],cam={x:0,y:0,k:1},sel='',path={},hide={},q='',tcut=1e18,play=0,drag=null,pan=null,
- hash='',since=0,P=[],R=[],feed=[],t0=0,t1=0,reveal=0,timer=0,first=true;
-var COL={core:'#f0883e',topic:'#58a6ff',lesson:'#8b98a5',conviction:'#d2a8ff',position:'#3fb950',person:'#ff7b72',wait:'#f2cc60',will:'#79c0ff',place:'#56d4dd',model:'#ff9bce'};
-var NAME={core:'Cœur',topic:'Sujets',lesson:'Leçons',conviction:'Convictions',position:'Positions',person:'Interlocuteurs',wait:'Questions en attente',will:'Intentions',place:'Communautés',model:'Modèles (LLM)'};
-var ONE={topic:'sujet',lesson:'leçon',conviction:'conviction',position:'position',person:'interlocuteur',wait:'question en attente',will:'intention',place:'communauté',model:'modèle'};
+ hash='',since=0,P=[],R=[],feed=[],t0=0,t1=0,reveal=0,timer=0,first=true,pulseOn=0,heat={},stat=null,act={},tr={},evn=0,sigs=0;
+var COL={core:'#f0883e',topic:'#58a6ff',lesson:'#8b98a5',conviction:'#d2a8ff',position:'#3fb950',person:'#ff7b72',wait:'#f2cc60',will:'#79c0ff',place:'#56d4dd',model:'#ff9bce',more:'#6e7681'};
+var NAME={core:'Cœur',topic:'Sujets',lesson:'Leçons',conviction:'Convictions',position:'Positions',person:'Interlocuteurs',wait:'Questions en attente',will:'Intentions',place:'Communautés',model:'Modèles (LLM)',more:'Regroupements (+N)'};
+var ONE={topic:'sujet',lesson:'leçon',conviction:'conviction',position:'position',person:'interlocuteur',wait:'question en attente',will:'intention',place:'communauté',model:'modèle',more:'regroupement'};
+var KCOL={read:'#56d4dd',triage:'#bc8cff',challenge:'#3fb950',breaker:'#f85149',follow:'#ff7b72',save:'#56d4dd',draft:'#a5d6ff',lesson_use:'#f0883e',lesson_new:'#d2a8ff',dojo_probe:'#58a6ff',dojo_verdict:'#3fb950',dojo_exam:'#e3b341'};
+var ICON={read:'👁',triage:'⚖',challenge:'🧩',breaker:'⛔',follow:'➕',save:'💾',draft:'✍',lesson_use:'📘',lesson_new:'🧠',dojo_probe:'🥋',dojo_verdict:'🏅',dojo_exam:'🎓'};
+var BAD={challenge:1,breaker:1,triage:1,follow:1,draft:1,dojo_verdict:1};
+var ACTN=[['llm','appels aux modèles'],['read','lectures'],['triage','triages'],['draft','brouillons'],['lesson_use','leçons utilisées'],['lesson_new','leçons apprises'],['post','posts'],['comment','commentaires'],['unverified','non vérifiés'],['challenge','défis'],['follow','suivis'],['save','sauvegardes'],['dojo_probe','tests du dojo'],['dojo_verdict','verdicts du dojo'],['dojo_exam','examens'],['breaker','alertes du breaker']];
+var HEAT=9000,dh=-1,dr=-1;
 var ctx=cv.getContext('2d'),side=d.getElementById('cx-side');
 function now(){return performance.now()}
 function size(){var r=cv.getBoundingClientRect(),dp=window.devicePixelRatio||1;cv.width=r.width*dp;cv.height=r.height*dp;ctx.setTransform(dp,0,0,dp,0,0)}
 function W(){return cv.clientWidth}function H(){return cv.clientHeight}
 function onTab(){var t=d.getElementById('codex');return t&&t.className.indexOf('on')>=0&&!d.hidden}
+function mark(){cv.setAttribute('data-nodes',N.length);cv.setAttribute('data-ev',evn);cv.setAttribute('data-sig',sigs)}
 function start(){if(started)return;started=true;size();poll();timer=setInterval(function(){if(onTab())poll()},6000)}
 function poll(){fetch('/tableau/codex?h='+encodeURIComponent(hash)+'&since='+since,{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json()}).then(function(g){
   var el=d.getElementById('cx-live');if(el)el.textContent='● '+new Date().toISOString().slice(11,19)+' UTC';
-  if(!g.same)update(g,first);if(!first&&g.ev)events(g.ev);since=g.id||since;first=false}).catch(function(){var el=d.getElementById('cx-live');if(el)el.textContent='hors ligne'})}
+  if(g.p)pulseOn=1;if(g.s)stat=g.s;if(g.act)act=g.act;if(g.tr)tr=g.tr;
+  if(!g.same)update(g,first);
+  if(g.ev){if(!first)events(g.ev);else if(pulseOn)replay(g.ev)}
+  if(pulseOn)renderStats();
+  since=g.id||since;first=false;mark()}).catch(function(){var el=d.getElementById('cx-live');if(el)el.textContent='hors ligne'})}
 function update(g,init){hash=g.h;t0=g.t0;t1=g.t1;var list=[];
  g.n.forEach(function(n){var id=n[7],o=M[id];
-  if(o){if(n[3]>o.s+0.01&&!init){fire(o,COL[o.k]);flash(o,COL[o.k])}o.l=n[1];o.d=n[2];o.s=n[3];o.t=n[4];o.f=n[5];o.c=n[6];list.push(o)}
-  else{o={id:id,k:n[0],l:n[1],d:n[2],s:n[3],t:n[4],f:n[5],c:n[6],x:0,y:0,vx:0,vy:0,born:init?-1:now(),o:init?1e9:-1,placed:0};list.push(o);
-   if(!init)say('+ '+(ONE[n[0]]||'point')+' : '+n[1],COL[n[0]])}});
+  if(o){if(!pulseOn&&n[3]>o.s+0.01&&!init){fire(o,COL[o.k]);flash(o,COL[o.k])}o.l=n[1];o.d=n[2];o.s=n[3];o.t=n[4];o.f=n[5];o.c=n[6];o.u=n[8]|0;o.lu=n[9]|0;o.dj=n[10]||'';list.push(o)}
+  else{o={id:id,k:n[0],l:n[1],d:n[2],s:n[3],sd:init?n[3]:1,t:n[4],f:n[5],c:n[6],u:n[8]|0,lu:n[9]|0,dj:n[10]||'',x:0,y:0,vx:0,vy:0,born:init?-1:now(),o:init?1e9:-1,placed:0};list.push(o);
+   if(!init&&n[0]!=='more')say('+ '+(ONE[n[0]]||'point')+' : '+n[1],COL[n[0]])}});
  N=list;M={};N.forEach(function(n,i){n.i=i;M[n.id]=n});E=g.e;adj=N.map(function(){return[]});E.forEach(function(e){adj[e[0]].push(e[1]);adj[e[1]].push(e[0])});
  var dep=N.map(function(){return-1}),qu=[0];dep[0]=0;while(qu.length){var u=qu.shift();adj[u].forEach(function(v){if(dep[v]<0){dep[v]=dep[u]+1;qu.push(v)}})}
  N.forEach(function(n,i){n.dep=dep[i]<0?9:dep[i];var b=-1;adj[i].forEach(function(v){if(dep[v]>=0&&dep[v]<dep[i])b=v});n.par=b});
@@ -855,37 +1024,80 @@ function wire(){var slider=d.getElementById('cx-t');slider.oninput=function(){tc
 function label(){var el=d.getElementById('cx-d');if(tcut>1e17||!t1){el.textContent='tout';return}el.textContent='jusqu\'au '+new Date(tcut*1000).toISOString().slice(0,10)}
 function legend(){var el=d.getElementById('cx-leg');el.textContent='';Object.keys(NAME).forEach(function(k){var b=d.createElement('label');var c=d.createElement('input');c.type='checkbox';c.checked=true;
  c.onchange=function(){hide[k]=!c.checked};var s=d.createElement('i');s.style.background=COL[k];b.appendChild(c);b.appendChild(s);b.appendChild(d.createTextNode(' '+NAME[k]));el.appendChild(b)})}
-function say(text,col){feed.unshift([text,col,new Date().toISOString().slice(11,19)]);feed.length=Math.min(feed.length,14);var el=d.getElementById('cx-feed');if(!el)return;el.textContent='';
+function say(text,col,stamp){feed.unshift([text,col,stamp||new Date().toISOString().slice(11,19)]);feed.length=Math.min(feed.length,16);var el=d.getElementById('cx-feed');if(!el)return;el.textContent='';
  feed.forEach(function(f){var r=d.createElement('div');r.style.color=f[1];r.textContent=f[2]+' '+f[0];el.appendChild(r)})}
-function signal(a,b,col,delay){if(a&&b)P.push({a:a,b:b,t0:now()+(delay||0),dur:650,col:col})}
-function flash(n,col){if(n)R.push({n:n,t0:now(),col:col})}
-function fire(n,col){var c=n,chain=[];while(c){chain.push(c);c=c.par>=0?N[c.par]:null}chain.reverse();for(var k=1;k<chain.length;k++)signal(chain[k-1],chain[k],col,(k-1)*300)}
-function events(ev){ev.forEach(function(e){
- if(e.k==='llm'){var m=M['m:'+e.t];var col=e.ok?'#3fb950':'#f85149';if(m){signal(N[0],m,col);flash(m,col)}say((e.ok?'⚡ appel réussi : ':'✗ appel échoué : ')+e.t,col)}
- else if(e.k==='pub'){flash(N[0],'#f0883e');var tp=N.filter(function(n){return n.k==='topic'});for(var i=0;i<Math.min(5,tp.length);i++)signal(N[0],tp[Math.floor(Math.random()*tp.length)],'#f0883e',i*120);
-  say('✔ '+(e.t==='post'?'post publié':e.t==='comment'?'commentaire publié':'contenu créé, non vérifié'),'#f0883e')}})}
+function signal(a,b,col,delay){if(a&&b&&P.length<90){sigs++;P.push({a:a,b:b,t0:now()+(delay||0),dur:650,col:col})}}
+function flash(n,col,delay){if(n&&R.length<90)R.push({n:n,t0:now()+(delay||0),col:col})}
+function warm(a,b,col,delay){var t=now()+(delay||0)+650,h={t:t,c:col};heat[a.id+'|'+b.id]=h;heat[b.id+'|'+a.id]=h}
+function fire(n,col,base){var c=n,chain=[];while(c){chain.push(c);c=c.par>=0?N[c.par]:null}chain.reverse();for(var k=1;k<chain.length;k++){var dl=(base||0)+(k-1)*300;signal(chain[k-1],chain[k],col,dl);if(pulseOn)warm(chain[k-1],chain[k],col,dl)}}
+function pick(kind,count){var l=N.filter(function(n){return n.k===kind&&shown(n)});l.sort(function(){return Math.random()-.5});return l.slice(0,count)}
+function ecol(e){if(e.k==='llm'||e.k==='pub')return e.k==='pub'?'#f0883e':(e.ok?'#3fb950':'#f85149');if(!e.ok&&BAD[e.k])return'#f85149';if(!e.ok&&e.k==='dojo_probe')return'#8b98a5';return KCOL[e.k]||'#8b98a5'}
+function describe(e){var col=ecol(e);
+ if(e.k==='llm')return[(e.ok?'⚡ appel réussi : ':'✗ appel échoué : ')+e.t,col];
+ if(e.k==='pub')return['✔ '+(e.t==='post'?'post publié':e.t==='comment'?'commentaire publié':'contenu créé, non vérifié'),col];
+ return[(ICON[e.k]||'•')+' '+e.t,col]}
+function ref(e,i){return e.r&&e.r[i]?M[e.r[i]]:null}
+function toLesson(e,col,base){var ln=ref(e,0);if(ln){fire(ln,col,base);flash(ln,col,(base||0)+700);return}
+ var tn=ref(e,1);if(tn){fire(tn,col,base);var mo=e.r&&e.r[1]&&e.r[1].slice(0,2)==='t:'?M['more:'+e.r[1].slice(2)]:null;if(mo){signal(tn,mo,col,(base||0)+300);flash(mo,col,(base||0)+950)}}else flash(N[0],col,base)}
+function animate(e){var col=ecol(e),core=N[0],i,pl;if(!core)return;
+ if(e.k==='llm'){var m=M['m:'+e.t];if(m){signal(core,m,col);flash(m,col);if(pulseOn)warm(core,m,col,0)}}
+ else if(e.k==='pub'){flash(core,col);var tp=pick('topic',5);for(i=0;i<tp.length;i++){signal(core,tp[i],col,i*120);if(pulseOn)warm(core,tp[i],col,i*120)}}
+ else if(!pulseOn)return;
+ else if(e.k==='read'){pl=pick('place',5);for(i=0;i<pl.length;i++){signal(pl[i],core,col,i*140);warm(pl[i],core,col,i*140)}flash(core,col,pl.length?700:0)}
+ else if(e.k==='lesson_use'){toLesson(e,col,0)}
+ else if(e.k==='lesson_new'){pl=pick('place',1);if(pl.length){signal(pl[0],core,col,0);warm(pl[0],core,col,0)}toLesson(e,col,pl.length?650:0)}
+ else if(e.k==='dojo_probe'){toLesson(e,col,0)}
+ else if(e.k==='dojo_verdict'){toLesson(e,col,0);var ln=ref(e,0);if(ln){flash(ln,col,900);flash(ln,col,1150)}}
+ else if(e.k==='dojo_exam'){flash(core,col);flash(core,col,260);flash(core,col,520)}
+ else if(e.k==='follow'){var pn=ref(e,0);if(pn){signal(core,pn,col);warm(core,pn,col,0);flash(pn,col,650)}else flash(core,col)}
+ else if(e.k==='draft'){var tn=ref(e,0);if(tn){fire(tn,col);flash(tn,col,650)}else flash(core,col)}
+ else{flash(core,col);if(e.k==='breaker')flash(core,col,300)}}
+function events(ev){var cut=now()-12000;for(var k in heat)if(heat[k].t<cut)delete heat[k];
+ ev.forEach(function(e,idx){evn++;var ds=describe(e);say(ds[0],ds[1],e.ts?new Date(e.ts*1000).toISOString().slice(11,19):null);if(idx>=ev.length-10)animate(e)})}
+function replay(ev){ev.slice(-14).forEach(function(e){var ds=describe(e);say(ds[0],ds[1],e.ts?new Date(e.ts*1000).toISOString().slice(11,19):null)})}
+function ago(sec){if(sec<90)return'il y a '+Math.max(1,Math.round(sec))+' s';if(sec<5400)return'il y a '+Math.round(sec/60)+' min';if(sec<172800)return'il y a '+Math.round(sec/3600)+' h';return'il y a '+Math.round(sec/86400)+' j'}
+function renderStats(){var el=d.getElementById('cx-stats');if(!el||!stat)return;el.textContent='';
+ function item(label,val){var s=d.createElement('span'),b=d.createElement('b');b.textContent=val;s.appendChild(b);s.appendChild(d.createTextNode(' '+label));el.appendChild(s)}
+ function grp(text){var g=d.createElement('div');g.className='grp';g.textContent=text;el.appendChild(g)}
+ item('leçons en mémoire',stat.lessons);item('sujet(s)',stat.topics);item('conviction(s)',stat.convictions);item('position(s)',stat.positions);item('interlocuteur(s)',stat.people);item('points dessinés',stat.shown);
+ if(stat.hidden>0)item('leçons non dessinées (comptées dans les « +N »)',stat.hidden);
+ var parts=ACTN.filter(function(a){return act[a[0]]>0}).map(function(a){return a[1]+' : '+act[a[0]]});
+ grp('Aujourd\'hui (UTC, depuis le dernier démarrage) : '+(parts.length?parts.join(' · '):'aucune action pour le moment'));
+ var dj=stat.dojo||{},dp=[];if(dj.p)dp.push('prouvées : '+dj.p);if(dj.m)dp.push('prometteuses : '+dj.m);if(dj.r)dp.push('écartées : '+dj.r);if(dj.t)dp.push('en test : '+dj.t);
+ if(tr&&tr.on!==undefined&&(tr.on||tr.probes)){var t='tests : '+tr.probes+' · examens : '+tr.exams;if(tr.on7!=null&&tr.off7!=null)t+=' · dernier examen : '+Math.round(tr.on7*100)+' % mémoire en marche contre '+Math.round(tr.off7*100)+' % coupée';dp.push(t)}
+ if(dp.length)grp('Dojo : '+dp.join(' · '))}
 function shown(n){return!hide[n.k]&&(n.t===0||n.t<=tcut)&&n.o<=reveal}
 function step(){var a=N.filter(shown),i,j,A,B,dx,dy,r2,f;
  for(i=0;i<a.length;i++){A=a[i];for(j=i+1;j<a.length;j++){B=a[j];dx=A.x-B.x;dy=A.y-B.y;r2=dx*dx+dy*dy+30;if(r2<40000){f=70/r2;A.vx+=dx*f;A.vy+=dy*f;B.vx-=dx*f;B.vy-=dy*f}}}
  E.forEach(function(e){A=N[e[0]];B=N[e[1]];if(!shown(A)||!shown(B))return;dx=B.x-A.x;dy=B.y-A.y;var L=Math.sqrt(dx*dx+dy*dy)+.01,want=A.k==='core'||B.k==='core'?120:45,f=(L-want)*.035;A.vx+=dx/L*f;A.vy+=dy/L*f;B.vx-=dx/L*f;B.vy-=dy/L*f});
- a.forEach(function(n){n.vx-=n.x*.004;n.vy-=n.y*.004;if(n.k==='core'){n.x=n.y=0;n.vx=n.vy=0;return}if(n===drag)return;n.vx*=.85;n.vy*=.85;n.x+=Math.max(-5,Math.min(5,n.vx));n.y+=Math.max(-5,Math.min(5,n.vy))})}
+ a.forEach(function(n){n.vx-=n.x*.004;n.vy-=n.y*.004;if(n.k==='core'){n.x=n.y=0;n.vx=n.vy=0;return}if(n===drag)return;n.vx*=.85;n.vy*=.85;n.x+=Math.max(-5,Math.min(5,n.vx));n.y+=Math.max(-5,Math.min(5,n.vy))});
+ N.forEach(function(n){n.sd+=(n.s-n.sd)*.06})}
 function sx(x){return W()/2+(x+cam.x)*cam.k}function sy(y){return H()/2+(y+cam.y)*cam.k}
-function draw(ts){ctx.clearRect(0,0,W(),H());var pulse=1+.08*Math.sin(ts/500);
- E.forEach(function(e){var A=N[e[0]],B=N[e[1]];if(!shown(A)||!shown(B))return;var on=path[e[0]+'-'+e[1]]||path[e[1]+'-'+e[0]];
-  ctx.strokeStyle=on?'#f0883e':(sel?'rgba(139,152,165,.12)':'rgba(139,152,165,.28)');ctx.lineWidth=on?2.4:1;ctx.beginPath();ctx.moveTo(sx(A.x),sy(A.y));ctx.lineTo(sx(B.x),sy(B.y));ctx.stroke()});
+function draw(ts){ctx.clearRect(0,0,W(),H());var pulse=1+.08*Math.sin(ts/500),epoch=Date.now()/1000,hc=0,rc=0;
+ E.forEach(function(e){var A=N[e[0]],B=N[e[1]];if(!shown(A)||!shown(B))return;var on=path[e[0]+'-'+e[1]]||path[e[1]+'-'+e[0]],h=heat[A.id+'|'+B.id],hu=h?(ts-h.t)/HEAT:2;
+  if(h&&hu>=0&&hu<1){ctx.strokeStyle=h.c;ctx.globalAlpha=.25+.7*(1-hu);ctx.lineWidth=1.2+2.6*(1-hu)}
+  else{ctx.strokeStyle=on?'#f0883e':(sel?'rgba(139,152,165,.12)':'rgba(139,152,165,.28)');ctx.lineWidth=on?2.4:1}
+  ctx.beginPath();ctx.moveTo(sx(A.x),sy(A.y));ctx.lineTo(sx(B.x),sy(B.y));ctx.stroke();ctx.globalAlpha=1});
  N.forEach(function(n){if(!shown(n))return;var m=q&&(n.l.toLowerCase().indexOf(q)>=0||n.d.toLowerCase().indexOf(q)>=0),dim=(sel&&!path[n.i]&&n.id!==sel)||(q&&!m);
   var age=n.born>0?(ts-n.born)/900:2,sc=age>=1?1:1-Math.pow(1-age,3)*Math.cos(age*9);if(age<0)sc=0;
-  var r=n.s*cam.k*(n.k==='core'?pulse:1)*1.2*Math.max(.01,sc)+1;ctx.globalAlpha=dim?.22:1;
-  if(n.k==='core'||n.id===sel||m||age<1){ctx.shadowColor=COL[n.k];ctx.shadowBlur=18}else ctx.shadowBlur=0;
+  var hot=n.hot?(ts-n.hot)/HEAT:2,isHot=pulseOn&&n.hot&&hot>=0&&hot<1;
+  var r=(pulseOn?n.sd:n.s)*cam.k*(n.k==='core'?pulse:1)*1.2*Math.max(.01,sc)+1;ctx.globalAlpha=dim?.22:1;
+  if(n.k==='core'||n.id===sel||m||age<1||isHot){ctx.shadowColor=isHot?n.hc:COL[n.k];ctx.shadowBlur=isHot?8+16*(1-hot):18}else ctx.shadowBlur=0;
   ctx.fillStyle=COL[n.k];ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r,0,6.2832);ctx.fill();ctx.shadowBlur=0;
   if(age>=0&&age<1.5){ctx.globalAlpha=(1-age/1.5)*.8;ctx.strokeStyle=COL[n.k];ctx.lineWidth=2;ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r*(1+age*5),0,6.2832);ctx.stroke()}
   if(n.k==='conviction'&&n.c!=null){ctx.strokeStyle='#fff';ctx.lineWidth=1;ctx.globalAlpha=(dim?.22:1)*n.c/10;ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r+3,0,6.2832);ctx.stroke()}
+  if(n.k==='more'){ctx.globalAlpha=dim?.22:.8;ctx.strokeStyle='#8b98a5';ctx.lineWidth=1.2;ctx.setLineDash([2,3]);ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r+2.5,0,6.2832);ctx.stroke();ctx.setLineDash([])}
   if(n.f){ctx.globalAlpha=dim?.22:.9;ctx.strokeStyle='#f85149';ctx.lineWidth=2;ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r+1.5,0,6.2832);ctx.stroke()}
-  if((cam.k>.9&&n.s>=3.5)||n.k==='core'||n.id===sel||m||cam.k>1.8||age<2.5&&n.born>0){ctx.globalAlpha=dim?.25:.95;ctx.fillStyle='#e6edf3';ctx.font='11px system-ui';ctx.textAlign='center';ctx.fillText(n.l.length>34?n.l.slice(0,33)+'…':n.l,sx(n.x),sy(n.y)-r-4)}
+  if(pulseOn&&n.k==='lesson'){
+   if(n.lu>0){var ag=epoch-n.lu;if(ag>=0&&ag<1800){hc++;ctx.globalAlpha=(dim?.22:1)*.6*(1-ag/1800);ctx.strokeStyle='#f0883e';ctx.lineWidth=2;ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r+3.5,0,6.2832);ctx.stroke()}}
+   if(n.dj){rc++;var dc=n.dj==='p'?'#3fb950':n.dj==='m'?'#d29922':n.dj==='r'?'#f85149':'#58a6ff';ctx.globalAlpha=(dim?.22:1)*(n.dj==='t'?.45+.4*Math.sin(ts/450):.9);ctx.strokeStyle=dc;ctx.lineWidth=n.dj==='p'?2.2:1.4;
+    if(n.dj==='r')ctx.setLineDash([3,3]);ctx.beginPath();ctx.arc(sx(n.x),sy(n.y),r+6,0,6.2832);ctx.stroke();ctx.setLineDash([])}}
+  if((cam.k>.9&&n.s>=3.5)||n.k==='core'||n.k==='more'||n.id===sel||m||cam.k>1.8||age<2.5&&n.born>0){ctx.globalAlpha=dim?.25:.95;ctx.fillStyle='#e6edf3';ctx.font='11px system-ui';ctx.textAlign='center';ctx.fillText(n.l.length>34?n.l.slice(0,33)+'…':n.l,sx(n.x),sy(n.y)-r-4)}
   ctx.globalAlpha=1});
- R=R.filter(function(r){var u=(ts-r.t0)/900;if(u>1)return false;ctx.globalAlpha=(1-u)*.9;ctx.strokeStyle=r.col;ctx.lineWidth=2;ctx.beginPath();ctx.arc(sx(r.n.x),sy(r.n.y),(r.n.s*1.2+2)*cam.k*(1+u*4),0,6.2832);ctx.stroke();ctx.globalAlpha=1;return true});
- P=P.filter(function(p){var u=(ts-p.t0)/p.dur;if(u<0)return true;if(u>1){flash(p.b,p.col);return false}
-  var x=sx(p.a.x+(p.b.x-p.a.x)*u),y=sy(p.a.y+(p.b.y-p.a.y)*u);ctx.shadowColor=p.col;ctx.shadowBlur=14;ctx.fillStyle=p.col;ctx.beginPath();ctx.arc(x,y,3.2,0,6.2832);ctx.fill();ctx.shadowBlur=0;return true})}
+ R=R.filter(function(r){var u=(ts-r.t0)/900;if(u<0)return true;if(u>1)return false;ctx.globalAlpha=(1-u)*.9;ctx.strokeStyle=r.col;ctx.lineWidth=2;ctx.beginPath();ctx.arc(sx(r.n.x),sy(r.n.y),((pulseOn?r.n.sd:r.n.s)*1.2+2)*cam.k*(1+u*4),0,6.2832);ctx.stroke();ctx.globalAlpha=1;return true});
+ P=P.filter(function(p){var u=(ts-p.t0)/p.dur;if(u<0)return true;if(u>1){p.b.hot=ts;p.b.hc=p.col;flash(p.b,p.col);return false}
+  var x=sx(p.a.x+(p.b.x-p.a.x)*u),y=sy(p.a.y+(p.b.y-p.a.y)*u);ctx.shadowColor=p.col;ctx.shadowBlur=14;ctx.fillStyle=p.col;ctx.beginPath();ctx.arc(x,y,3.2,0,6.2832);ctx.fill();ctx.shadowBlur=0;return true});
+ if(hc!==dh||rc!==dr){dh=hc;dr=rc;cv.setAttribute('data-halo',hc);cv.setAttribute('data-ring',rc)}}
 function loop(){if(!d.getElementById('cx'))return;if(reveal<N.length+2)reveal+=2;
  if(play){var s=d.getElementById('cx-t');var v=+s.value+4;if(v>=1000){play=0;v=1000;tcut=1e18}else tcut=t0+(t1-t0)*(v/1000);s.value=v;label()}
  step();requestAnimationFrame(function(ts){draw(ts);loop()})}
@@ -894,7 +1106,10 @@ function mkpath(){path={};if(!sel||!M[sel]){sel='';return}var c=M[sel].i;path[c]
 function choose(i){sel=i>=0?N[i].id:'';mkpath();panel(i)}
 function panel(i){side.textContent='';function el(t,s){var e=d.createElement(t);e.textContent=s;side.appendChild(e);return e}
  if(i<0){el('b','Choisis un point');return}var n=N[i];var h=el('b',n.l);h.style.color=COL[n.k];el('div',NAME[n.k]).className='note';
- el('p',n.d||'—');var route=[],c=i;while(c>=0){route.push(N[c].l);c=N[c].par}
+ el('p',n.d||'—');
+ if(pulseOn&&n.k==='lesson'){var us='Utilisée '+n.u+' fois';if(n.lu>0)us+=' ; dernière fois '+ago(Date.now()/1000-n.lu);el('div',us).className='note';
+  if(n.dj)el('div','Dojo : '+(n.dj==='p'?'leçon prouvée (elle aide vraiment)':n.dj==='m'?'prometteuse (encore en test)':n.dj==='r'?'écartée (elle gênait : jamais réinjectée)':'en cours de test')).className='note'}
+ var route=[],c=i;while(c>=0){route.push(N[c].l);c=N[c].par}
  if(route.length>1){el('div','Route jusqu\'au cœur').className='note';el('p',route.join(' → '))}
  var nb=adj[i].map(function(j){return N[j].l}).slice(0,8);if(nb.length){el('div','Relié à').className='note';el('p',nb.join(' · '))}
  if(n.f){el('p','⚠ '+(n.k==='conviction'?'déjà révisée':n.k==='position'?'déjà contestée':n.k==='model'?'beaucoup d\'échecs':'sans réponse'))}}
@@ -956,6 +1171,7 @@ ul.log li{padding:3px 0;border-bottom:1px solid #1b222b;word-break:break-word}.t
 .cx-leg{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:#b6c2cf;margin:0 0 8px}.cx-leg i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-left:4px}
 .cx-wrap{display:grid;grid-template-columns:1fr 280px;gap:10px}#cx{width:100%;height:600px;background:radial-gradient(circle at 50% 50%,#141b26,#0a0e14);border-radius:10px;touch-action:none;cursor:grab}
 aside{min-width:0}#cx-side{background:#161b22;border:1px solid #222b36;border-radius:10px;padding:10px 12px;max-height:330px;overflow:auto;font-size:13px;word-break:break-word}
+.cx-stats{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;color:#b6c2cf;margin:0 0 8px;padding:6px 10px;background:#161b22;border:1px solid #222b36;border-radius:8px}.cx-stats b{color:#e6edf3;font-weight:650}.cx-stats .grp{flex-basis:100%;color:#8b98a5}
 .feed{background:#161b22;border:1px solid #222b36;border-radius:10px;padding:6px 10px;font-size:12px;max-height:240px;overflow:auto}.feed div{padding:3px 0;border-bottom:1px solid #1b222b;word-break:break-word}
 @media(max-width:800px){.cx-wrap{grid-template-columns:1fr}#cx{height:440px}#cx-side{max-height:none}}
 """
@@ -1116,12 +1332,13 @@ def install(app, meta, agent_name, version, scrub, snapshot_extra=None, conv_row
                 today = (_hist(meta)["llm"].get(_today()) or {})
                 cx["models"] = [{"k": k, "calls": v[0], "fails": v[1], "err": v[2]} for k, v in today.items() if isinstance(v, list) and len(v) == 4]
             data = build_codex(cx, cached_brain(), agent_name)
+            live = pulse_on()
             digest = hashlib.md5(json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
             try:
                 since = int(request.args.get("since", "0"))
             except ValueError:
                 since = 0
-            with LOCK:
+            with EV_LOCK:
                 events = [dict(e) for e in BRAIN if e["i"] > since][-30:]
                 last_id = _EV["n"]
             if request.args.get("h", "") == digest:        # rien de nouveau : réponse minuscule (la bande passante compte)
@@ -1129,6 +1346,9 @@ def install(app, meta, agent_name, version, scrub, snapshot_extra=None, conv_row
             else:
                 data.update(h=digest, ev=events, id=last_id)
                 body = data
+            if live:                                       # hors empreinte : ces deux valeurs changent à chaque événement
+                body["act"] = act_today()
+                body["tr"] = dojo_brief(extra.get("training"))
             raw = json.dumps(body, ensure_ascii=False).replace("<", "\\u003c")
             return headers(Response(raw, mimetype="application/json"))
 
