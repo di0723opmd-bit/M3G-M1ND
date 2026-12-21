@@ -1,4 +1,11 @@
-"""DakarMind v2.14.0 : trois greffes, chacune coupable, la réciprocité des fils, plus le dojo d'entraînement.
+"""DakarMind v2.15.0 : trois greffes, chacune coupable, la réciprocité des fils, le dojo d'entraînement, plus le CODEX vivant.
+
+v2.15.0 : le CODEX (onglet du tableau de bord) devient vivant (ENABLE_BRAIN_PULSE, « True » par défaut) : le cerveau grandit avec la
+          mémoire (taille du cœur, des sujets et des leçons ; nœuds « +N leçons » au-delà des 140 dessinées ; compteurs) et chaque
+          action réelle de l'agent y fait circuler un signal : leçon utilisée (touch_lessons), leçon apprise (learn_from_thread),
+          tests, verdicts et examens du dojo, plus la lecture, le triage, le défi, le suivi, la sauvegarde et le brouillon (lus
+          dans les lignes de journal existantes, aucune ligne ajoutée). Lecture seule, aucun appel réseau, aucun appel LLM, aucune
+          écriture sur Moltbook. Interrupteur coupé : le CODEX de la v2.14.0, à l'identique.
 
 v2.14.0 : le dojo (dakarmind_training.py, ENABLE_TRAINING, facultatif) : un fil à part teste les leçons de la mémoire sur des
           exercices dont la bonne réponse est connue, avec des clés d'entraînement à elles (TRAIN_GEMINI_API_KEY,
@@ -273,6 +280,7 @@ ENABLE_GROQ_MODEL_COOLDOWN = env_on("ENABLE_GROQ_MODEL_COOLDOWN")  # 23 quota du
 ENABLE_POST_TRIM = env_on("ENABLE_POST_TRIM")                    # 24 post trop long : raccourci à des paragraphes entiers au lieu d'être rejeté
 ENABLE_RECIPROCITY = env_on("ENABLE_RECIPROCITY")                # 25 nouveaux fils : ceux où l'on converse passent d'abord (dakarmind_reciprocity.py)
 ENABLE_TRAINING = env_on("ENABLE_TRAINING")                      # 26 dojo : leçons testées sur clés d'entraînement à part (dakarmind_training.py)
+ENABLE_BRAIN_PULSE = env_on("ENABLE_BRAIN_PULSE")                # 27 CODEX vivant : le cerveau grandit et chaque action y fait un signal (tableau de bord)
 
 KARMA_MIN_POSTS = 2             # posts par format avant de tenir compte de sa moyenne
 KARMA_MIN_AGE = 3600            # un post de moins d'une heure n'a pas encore ses votes
@@ -2445,6 +2453,8 @@ def learn_from_thread(post, comments):
         with STATE_LOCK:
             LESSONS["processed_threads"] = (LESSONS["processed_threads"] + [thread_id])[-PROCESSED_THREADS_MAX:]
             save_lessons()
+        for lesson in added:                        # v2.15.0 : une leçon apprise est un signal du CODEX
+            brain_pulse("lesson_new", f"leçon apprise : {lesson['correction']}", True, lesson)
         if added:
             logger.info(
                 "Mémoire de leçons : %s leçon(s) retenue(s) du fil %s (sujets : %s) | total %s/%s | répartition : %s | "
@@ -2456,6 +2466,40 @@ def learn_from_thread(post, comments):
     except Exception:
         logger.exception("Mémoire de leçons : erreur ignorée (la lecture continue)")
         return 0
+
+
+def brain_pulse(kind, text="", ok=True, lesson=None, refs=None):
+    """v2.15.0 : un fait réel de plus dans le CODEX du tableau de bord (leçon utilisée ou apprise, étapes du dojo). Sans effet si
+    ENABLE_BRAIN_PULSE est coupé ou si le tableau est absent ; mémoire bornée ; jamais d'exception, jamais de réseau ni de LLM."""
+    if not ENABLE_BRAIN_PULSE or dashboard is None:
+        return
+    try:
+        if lesson is not None:                      # mêmes identifiant et sujet que la leçon stockée (clean_loaded_lesson)
+            refs = [dashboard.ref_lesson(str(lesson["id"])[:16]), dashboard.ref_topic(str(lesson["topic"]).strip()[:LESSON_TOPIC_MAX])]
+        dashboard.pulse(kind, plus.scrub(str(text)), ok, refs)
+    except Exception:  # noqa: BLE001
+        return
+
+
+def learned_status(lesson_id):
+    """v2.15.0 : statut de la leçon au dojo (« proven », « promising », « refuted », « testing »...), « » sans dojo. Pour le CODEX."""
+    if not ENABLE_TRAINING or training is None:
+        return ""
+    try:
+        return str(training.status_of(lesson_id) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def training_event(kind, lesson_id="", topic="", text="", ok=True):
+    """v2.15.0 : rappel du dojo (test, verdict, examen) -> signal du CODEX. Ne lève jamais."""
+    refs = None
+    if lesson_id and dashboard is not None:
+        try:
+            refs = [dashboard.ref_lesson(lesson_id), dashboard.ref_topic(topic)]
+        except Exception:  # noqa: BLE001
+            refs = None
+    brain_pulse(kind, text, ok, None, refs)
 
 
 def learned_bonus(lesson_id):
@@ -2540,6 +2584,7 @@ def touch_lessons(ids):
     """Après une réponse ou un post REUSSI : met à jour localement last_used_at et use_count des leçons injectées."""
     if not ids:
         return
+    used = []
     with STATE_LOCK:
         stamp = utc_now().isoformat(timespec="seconds")
         for lesson in LESSONS["lessons"]:
@@ -2547,7 +2592,10 @@ def touch_lessons(ids):
                 lesson["use_count"] += 1
                 lesson["last_used_at"] = stamp
                 lesson["decay_score"] = DECAY_START
+                used.append(lesson)
         save_lessons()
+    for lesson in used[:4]:                         # v2.15.0 : une leçon utilisée est un signal du CODEX (hors verrou)
+        brain_pulse("lesson_use", f"leçon utilisée : {lesson['correction']}", True, lesson)
 
 
 def log_lessons_state():
@@ -6035,6 +6083,7 @@ def dakarmind_loop():
     logger.info("v2.13.1 : réciprocité des fils %s", "active" if (ENABLE_RECIPROCITY and reciprocity is not None) else "coupée ou fichier absent")
     start_training()
     logger.info("v2.14.0 : dojo d'entraînement %s", training.status_line() if (training is not None and ENABLE_TRAINING) else "coupé ou fichier absent")
+    logger.info("v2.15.0 : CODEX vivant %s", "actif (le cerveau grandit, chaque action y fait un signal)" if (ENABLE_BRAIN_PULSE and dashboard is not None) else "coupé ou tableau absent")
     plus.log_plus_startup(META)
     if OPS_STORE is not None:
         logger.info(
@@ -6227,6 +6276,7 @@ def start_training():
             user_prompt=training_user_prompt, notes_block=training_notes_block, select=select_lessons,
             form_problem=training_form_problem, finish=complete_sentences,
             forbidden=[MOLTBOOK_API_KEY, GITHUB_TOKEN, plus.supabase_key()] + [provider_key(n) for n in PROVIDER_KEYS],
+            on_event=training_event,          # v2.15.0 : tests, verdicts et examens deviennent des signaux du CODEX
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Entraînement : démarrage impossible (%s)", type(exc).__name__)
@@ -6317,7 +6367,8 @@ def dashboard_extra():
             "codex": {
                 "mission": DESCRIPTION,
                 "lessons": [{"id": x.get("id"), "topic": x.get("topic"), "correction": x.get("correction"), "lesson": x.get("lesson"),
-                             "use_count": x.get("use_count"), "created_at": x.get("created_at"), "related_to": x.get("related_to")}
+                             "use_count": x.get("use_count"), "created_at": x.get("created_at"), "related_to": x.get("related_to"),
+                             "last_used_at": x.get("last_used_at"), "dojo": learned_status(x.get("id"))}      # v2.15.0 : CODEX vivant
                             for x in LESSONS.get("lessons", []) if isinstance(x, dict)],
                 "positions": list(state["positions"]), "submolts": list(META.get("submolts_adopted", [])),
                 "intents": [b["t"] for b in blockers[:6]] + (
@@ -6343,7 +6394,7 @@ if OPS_STORE is not None:
     ops.attach(app, OPS_STORE)
 if dashboard is not None and os.getenv("ENABLE_DASHBOARD", "True").strip().lower() in ("1", "true", "yes", "on"):
     dashboard.install(
-        app, META, AGENT_NAME, "2.14.0", plus.scrub, snapshot_extra=dashboard_extra,
+        app, META, AGENT_NAME, "2.15.0", plus.scrub, snapshot_extra=dashboard_extra,
         conv_rows=(THREAD_RT.overview if THREAD_RT is not None else None), brain_rows=codex_rows)
 
 
