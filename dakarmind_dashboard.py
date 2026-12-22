@@ -1,4 +1,4 @@
-"""dakarmind_dashboard.py 2.2.0 : tableau de bord /tableau à onglets pour DakarMind (greffe facultative, lecture seule).
+"""dakarmind_dashboard.py 2.2.1 : tableau de bord /tableau à onglets pour DakarMind (greffe facultative, lecture seule).
 
 Onglets : Vue d'ensemble (compteurs à l'instant T, plafonds, « pourquoi ne publie-t-il pas »), Activité (heure par heure, 14 jours),
 Modèles (appels et échecs par fournisseur et modèle, 7 jours), Conversations (mémoire du fil), Bande passante (30 jours, projection),
@@ -8,6 +8,10 @@ v2.2.0 (CODEX vivant, interrupteur ENABLE_BRAIN_PULSE, « True » par défaut) :
 et des leçons, nœuds « +N leçons », compteurs) et chaque action réelle de l'agent (lecture, triage, défi, suivi, sauvegarde, brouillon,
 leçon apprise ou utilisée, test du dojo) fait circuler un signal sur la vraie route cœur -> sujet -> leçon. Interrupteur coupé :
 l'ancien CODEX, à l'identique.
+
+v2.2.1 : la taille du cœur et des sujets suit l'USAGE cumulé des leçons (somme des utilisations) en plus du remplissage de la mémoire. La mémoire de
+main.py est plafonnée (3000 leçons, 300 par sujet) : mesurée sur le seul nombre de leçons, elle atteignait son maximum dès la première ouverture
+et ne bougeait plus jamais.
 
 Aucune clé, aucune variable d'environnement, aucun texte de brouillon n'est affiché. Aucun script externe : un peu de JavaScript
 intégré (onglets, filtres, actualisation) protégé par un nonce ; sans JavaScript, tous les onglets s'affichent à la suite.
@@ -37,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 logger = logging.getLogger("dakarmind")
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 STARTED = time.time()
 LOCK = threading.RLock()
 RESPONSES_HOST = "(réponses servies)"
@@ -780,6 +784,9 @@ def tab_journal(ctx):
 CODEX_CAPS = {"models": 12, "lessons": 100, "convictions": 40, "positions": 40, "interlocutors": 25, "pending": 12, "intents": 10, "submolts": 20, "topics": 24}
 # v2.2.0 (interrupteur ENABLE_BRAIN_PULSE) : plus de sujets et de leçons dessinés ; le reste est compté dans des nœuds « +N ».
 GROW_CAPS = {**CODEX_CAPS, "lessons": 140, "topics": 40}
+# v2.2.1 : capacités de la mémoire de main.py (LESSONS_MAX 3000, LESSONS_PER_TOPIC_MAX 300) et parts de la taille des nœuds
+GROW_FULL, GROW_TOPIC_FULL = 3000, 300
+GROW_CORE_FILL, GROW_CORE_USE, GROW_TOPIC_FILL, GROW_TOPIC_USE = 4.0, 9.0, 3.0, 7.0
 DOJO_CODE = {"proven": "p", "promising": "m", "refuted": "r", "testing": "t"}
 
 
@@ -831,8 +838,15 @@ def build_codex(cx, rows, agent):
     pos_rows = [x for x in (cx.get("positions") or []) if isinstance(x, dict)][-caps["positions"]:]
     ppl_rows = [r for r in (rows.get("interlocutors") or []) if isinstance(r, dict) and _clip(r.get("handle"), 40)][:caps["interlocutors"]]
     memory_total = len(lessons) + len(conv_rows) + len(pos_rows) + len(ppl_rows)
-    # v2.2.0 : le cœur grandit avec la mémoire (échelle logarithmique : 0 -> 10, 100 -> 15, 2000 -> 18)
-    core = node("core", "core", agent, cx.get("mission") or "", 10 + min(8.0, 1.6 * math.log1p(memory_total / 4.0)) if grow else 10)
+    # v2.2.1 : l'usage cumulé des leçons (somme des utilisations, par sujet et au total) ; borné pour qu'une donnée folle ne casse rien
+    uses_topic = {}
+    for item in lessons:
+        uses_topic[_key(item.get("topic"))] = uses_topic.get(_key(item.get("topic")), 0) + min(10 ** 9, max(0, int(_num(item.get("use_count")))))
+    uses_total = sum(uses_topic.values())
+    # v2.2.1 : le cœur = 10 + remplissage de la mémoire (0 à 4, racine : monte vite puis se calme) + usage cumulé (0 à 9, logarithme : 100 -> 3,5 ;
+    # 1000 -> 5,6 ; 10 000 -> 7,7). Mesuré sur le seul nombre de leçons, il plafonnait dès 590 leçons alors que la mémoire en garde 3000.
+    core = node("core", "core", agent, cx.get("mission") or "",
+                10 + GROW_CORE_FILL * math.sqrt(min(1.0, memory_total / GROW_FULL)) + min(GROW_CORE_USE, 0.9 * math.log1p(uses_total / 2.0)) if grow else 10)
     per_topic = {}
     for item in lessons:
         per_topic[_key(item.get("topic"))] = per_topic.get(_key(item.get("topic")), 0) + 1
@@ -857,8 +871,12 @@ def build_codex(cx, rows, agent):
             if len([k for k in topic_ids]) >= caps["topics"]:
                 return rest_node() if (grow and rest_topics) else core
             count = per_topic.get(key, 0)
-            topic_ids[key] = node("t:" + key, "topic", key, f"Sujet : {count} leçon(s) en mémoire.",
-                                  4 + min(10.0, 2.0 * math.log1p(count)) if grow else 4 + min(5, count ** 0.5 / 2))
+            topic_uses = uses_topic.get(key, 0)
+            topic_ids[key] = node("t:" + key, "topic", key,
+                                  f"Sujet : {count} leçon(s) en mémoire" + (f", {topic_uses} utilisation(s) cumulée(s)." if grow else "."),
+                                  # v2.2.1 : 4 + remplissage du sujet (0 à 3, plafond de 300 leçons) + usage cumulé du sujet (0 à 7) : maximum 14
+                                  4 + GROW_TOPIC_FILL * math.sqrt(min(1.0, count / GROW_TOPIC_FULL)) + min(GROW_TOPIC_USE, 0.8 * math.log1p(topic_uses / 2.0))
+                                  if grow else 4 + min(5, count ** 0.5 / 2))
             link(core, topic_ids[key])
         return topic_ids[key]
 
@@ -875,7 +893,7 @@ def build_codex(cx, rows, agent):
     for item in chosen:
         ident = "l:" + str(item.get("id"))
         text = f"{_clip(item.get('correction'), 160)} — {_clip(item.get('lesson'), 200)}"
-        use = int(_num(item.get("use_count")))
+        use = min(10 ** 9, max(0, int(_num(item.get("use_count")))))      # v2.2.1 : entier géant ou négatif : borné (le tableau 2.1.0 plantait)
         code = DOJO_CODE.get(str(item.get("dojo") or ""), "")
         idx = node(ident, "lesson", item.get("correction") or item.get("lesson") or "leçon", text,
                    2 + min(5.5, 1.3 * math.log1p(use)) if grow else 2 + min(3, use ** 0.5), _epoch(item.get("created_at")),
@@ -945,7 +963,8 @@ def build_codex(cx, rows, agent):
     if grow:
         out["p"] = 1
         out["s"] = {"lessons": len(lessons), "topics": len(per_topic), "convictions": len(conv_rows), "positions": len(pos_rows),
-                    "people": len(ppl_rows), "shown": len(nodes), "hidden": max(0, len(lessons) - len(chosen)), "dojo": dojo_count}
+                    "people": len(ppl_rows), "shown": len(nodes), "hidden": max(0, len(lessons) - len(chosen)), "dojo": dojo_count,
+                    "uses": uses_total}
     return out
 
 
@@ -1059,7 +1078,7 @@ function ago(sec){if(sec<90)return'il y a '+Math.max(1,Math.round(sec))+' s';if(
 function renderStats(){var el=d.getElementById('cx-stats');if(!el||!stat)return;el.textContent='';
  function item(label,val){var s=d.createElement('span'),b=d.createElement('b');b.textContent=val;s.appendChild(b);s.appendChild(d.createTextNode(' '+label));el.appendChild(s)}
  function grp(text){var g=d.createElement('div');g.className='grp';g.textContent=text;el.appendChild(g)}
- item('leçons en mémoire',stat.lessons);item('sujet(s)',stat.topics);item('conviction(s)',stat.convictions);item('position(s)',stat.positions);item('interlocuteur(s)',stat.people);item('points dessinés',stat.shown);
+ item('leçons en mémoire',stat.lessons);if(stat.uses!==undefined)item('utilisations cumulées',stat.uses);item('sujet(s)',stat.topics);item('conviction(s)',stat.convictions);item('position(s)',stat.positions);item('interlocuteur(s)',stat.people);item('points dessinés',stat.shown);
  if(stat.hidden>0)item('leçons non dessinées (comptées dans les « +N »)',stat.hidden);
  var parts=ACTN.filter(function(a){return act[a[0]]>0}).map(function(a){return a[1]+' : '+act[a[0]]});
  grp('Aujourd\'hui (UTC, depuis le dernier démarrage) : '+(parts.length?parts.join(' · '):'aucune action pour le moment'));
